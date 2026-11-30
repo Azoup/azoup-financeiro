@@ -1,7 +1,8 @@
-const { getUserFromBearer } = require('../nfe/_lib/supabaseAdmin');
+const { getUserFromBearer, getAdmin } = require('../nfe/_lib/supabaseAdmin');
 const { getAzoupAdminClient } = require('./_lib/azoupAdminClient');
 const { carregarDashboardAzoup } = require('./_lib/dashboardData');
 const { listarFaturasAzoup } = require('./_lib/faturasAzoup');
+const { cruzarAzoupComClientesLocais } = require('./_lib/cruzamentoAzoup');
 
 module.exports = async function handler(req, res) {
   if (req.method !== 'GET' && req.method !== 'POST') {
@@ -22,6 +23,27 @@ module.exports = async function handler(req, res) {
       const status = typeof q.status === 'string' ? q.status : 'todos';
       const data = await listarFaturasAzoup(admin, { from, to, status });
       return res.status(200).json({ success: true, ...data });
+    }
+
+    if (resource === 'cruzamento' || resource === 'cruzar' || resource === 'migrados') {
+      const dash = await carregarDashboardAzoup(admin);
+      const adminLocal = getAdmin();
+      const { data: locais, error } = await adminLocal
+        .from('clientes')
+        .select(
+          'id, nome, nome_fantasia, cnpj, email, mensalidade, cancelado, ativo, data_cancelamento',
+        )
+        .limit(10000);
+      if (error) throw new Error(error.message);
+      const matches = cruzarAzoupComClientesLocais(dash.clientes ?? [], locais ?? []);
+      return res.status(200).json({
+        success: true,
+        gerado_em: new Date().toISOString(),
+        total_azoup: (dash.clientes ?? []).length,
+        total_local: (locais ?? []).length,
+        total_matches: matches.length,
+        matches,
+      });
     }
 
     const data = await carregarDashboardAzoup(admin);

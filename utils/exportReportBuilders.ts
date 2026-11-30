@@ -6,6 +6,7 @@ import type { PerfilCobrancaInput } from '@/types/contasReceber';
 import type { VendaDetail, VendaFinanceiroStats, VendaListRow } from '@/types/vendas';
 import type { ClienteSituacaoFiltro } from '@/services/clientsService';
 import type { AzoupClienteResumo } from '@/types/azoupAdmin';
+import type { AzoupCruzamentoMatch } from '@/services/azoupCruzamentoService';
 import { formatBRL } from '@/utils/currency';
 import { formatBRDate, formatDateTimeBRFromISO, parseISODate } from '@/utils/date';
 import { vendaDescricaoResumo } from '@/utils/vendasDescricao';
@@ -158,6 +159,85 @@ export function buildAzoupClientesExport(
       tableSection('Clientes', columns, pdfRows),
     ],
     sheets: [{ name: 'Clientes Azoup', columns, rows: excelRows }],
+  };
+}
+
+export function buildAzoupCruzamentoExport(
+  matches: AzoupCruzamentoMatch[],
+  opts: { totalAzoup: number; totalLocal: number },
+): ExportReportPayload {
+  const criterioLabel = (c: AzoupCruzamentoMatch['criterio']) =>
+    c === 'cnpj' ? 'CNPJ' : c === 'email' ? 'E-mail' : 'Nome';
+
+  const columns = [
+    'Cliente (sistema antigo)',
+    'Situação local',
+    'CNPJ local',
+    'Mensalidade local',
+    'Cliente Azoup Web',
+    'Status Azoup',
+    'Plano',
+    'Valor Web',
+    'CNPJ Web',
+    'Match',
+  ];
+
+  const rows = matches.map((m) => [
+    m.local.nome,
+    m.local.situacao,
+    m.local.cnpj,
+    formatBRL(m.local.mensalidade),
+    m.azoup.nome,
+    m.azoup.status,
+    m.azoup.plano,
+    formatBRL(m.azoup.valor_centavos / 100),
+    m.azoup.cnpj,
+    criterioLabel(m.criterio),
+  ]);
+
+  const excelRows = matches.map((m) => [
+    m.local.nome,
+    m.local.situacao,
+    m.local.cnpj,
+    Number(m.local.mensalidade) || 0,
+    m.azoup.nome,
+    m.azoup.status,
+    m.azoup.plano,
+    Number((m.azoup.valor_centavos / 100).toFixed(2)),
+    m.azoup.cnpj,
+    criterioLabel(m.criterio),
+  ]);
+
+  const ativos = matches.filter((m) => m.local.situacao === 'Ativo').length;
+  const cancelados = matches.filter((m) => m.local.situacao === 'Cancelado').length;
+
+  return {
+    title: 'Cruzamento Azoup Web × Sistema antigo',
+    subtitle:
+      'Clientes presentes nos dois sistemas (saíram do antigo e estão no Azoup Web). Ativos e cancelados do cadastro local.',
+    sections: [
+      kvSection('Resumo', [
+        { label: 'Clientes Azoup Web', value: String(opts.totalAzoup) },
+        { label: 'Clientes locais (ativos + cancelados)', value: String(opts.totalLocal) },
+        { label: 'Presentes nos dois', value: String(matches.length) },
+        { label: 'Locais ativos no cruzamento', value: String(ativos) },
+        { label: 'Locais cancelados no cruzamento', value: String(cancelados) },
+        {
+          label: 'Match por CNPJ',
+          value: String(matches.filter((m) => m.criterio === 'cnpj').length),
+        },
+        {
+          label: 'Match por e-mail',
+          value: String(matches.filter((m) => m.criterio === 'email').length),
+        },
+        {
+          label: 'Match por nome',
+          value: String(matches.filter((m) => m.criterio === 'nome').length),
+        },
+      ]),
+      tableSection('Clientes nos dois sistemas', columns, rows),
+    ],
+    sheets: [{ name: 'Cruzamento', columns, rows: excelRows }],
   };
 }
 

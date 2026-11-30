@@ -1,10 +1,15 @@
 import { Card } from '@/components/Card';
 import { ExportReportButtons } from '@/components/ExportReportButtons';
 import { ConfirmarEmitirNfseModal } from '@/components/mensalidades/ConfirmarEmitirNfseModal';
+import { PrimaryButton } from '@/components/PrimaryButton';
 import { useAuth } from '@/context/AuthContext';
 import { useEmpresaFiltro } from '@/context/EmpresaFiltroContext';
 import { useDebounce } from '@/hooks/useDebounce';
 import { fetchAzoupDashboard } from '@/services/azoupAdminService';
+import {
+  carregarLocaisAtivosECancelados,
+  cruzarAzoupComLocais,
+} from '@/services/azoupCruzamentoService';
 import { setAzoupClienteSistemaAntigo } from '@/services/azoupMarcadoresService';
 import { emitirNfseClienteAzoup } from '@/services/azoupNfseService';
 import { colors, radius, spacing } from '@/theme/colors';
@@ -12,7 +17,8 @@ import { fonts } from '@/theme/typography';
 import type { AzoupClienteResumo, AzoupDashboardData, AzoupStatusGrupo } from '@/types/azoupAdmin';
 import { formatBRL } from '@/utils/currency';
 import { formatDateTimeBRFromISO } from '@/utils/date';
-import { buildAzoupClientesExport } from '@/utils/exportReportBuilders';
+import { exportReportPdf } from '@/utils/exportReport';
+import { buildAzoupClientesExport, buildAzoupCruzamentoExport } from '@/utils/exportReportBuilders';
 import { Ionicons } from '@expo/vector-icons';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
@@ -117,6 +123,7 @@ export default function AzoupDashboardScreen() {
   const [nfLoading, setNfLoading] = useState(false);
   const [nfMsg, setNfMsg] = useState<string | null>(null);
   const [marcandoId, setMarcandoId] = useState<string | null>(null);
+  const [cruzandoPdf, setCruzandoPdf] = useState(false);
 
   const load = useCallback(async () => {
     const d = await fetchAzoupDashboard();
@@ -216,6 +223,39 @@ export default function AzoupDashboardScreen() {
     },
     [user?.id],
   );
+
+  const onGerarPdfCruzamento = useCallback(async () => {
+    if (!user?.id || !data?.clientes?.length) {
+      Toast.show({ type: 'info', text1: 'Carregue o painel Azoup antes de gerar o PDF.' });
+      return;
+    }
+    setCruzandoPdf(true);
+    try {
+      const locais = await carregarLocaisAtivosECancelados(user.id);
+      const matches = cruzarAzoupComLocais(data.clientes, locais);
+      if (!matches.length) {
+        Toast.show({
+          type: 'info',
+          text1: 'Nenhum cliente em comum encontrado (CNPJ, e-mail ou nome).',
+        });
+        return;
+      }
+      await exportReportPdf(
+        buildAzoupCruzamentoExport(matches, {
+          totalAzoup: data.clientes.length,
+          totalLocal: locais.length,
+        }),
+      );
+      Toast.show({
+        type: 'success',
+        text1: `PDF gerado · ${matches.length} cliente(s) nos dois sistemas.`,
+      });
+    } catch (e) {
+      Toast.show({ type: 'error', text1: (e as Error).message });
+    } finally {
+      setCruzandoPdf(false);
+    }
+  }, [user?.id, data]);
 
   useEffect(() => {
     setPagina((atual) => Math.min(atual, totalPaginas));
@@ -482,6 +522,22 @@ export default function AzoupDashboardScreen() {
               })
             }
           />
+          <PrimaryButton
+            title={
+              cruzandoPdf
+                ? 'Cruzando antigo × Web…'
+                : 'PDF: quem saiu do antigo p/ o Web'
+            }
+            variant="secondary"
+            loading={cruzandoPdf}
+            disabled={!user?.id || !data?.clientes?.length || cruzandoPdf}
+            onPress={() => void onGerarPdfCruzamento()}
+            style={styles.cruzamentoBtn}
+          />
+          <Text style={styles.cruzamentoHint}>
+            Compara Azoup Web com clientes cadastrados (ativos e cancelados) por CNPJ, e-mail e
+            nome.
+          </Text>
 
           <View style={styles.searchWrap}>
             <Ionicons name="search" size={16} color={colors.gray400} />
@@ -853,6 +909,15 @@ const styles = StyleSheet.create({
     color: colors.gray600,
   },
   chipTxtOn: { color: colors.white },
+  cruzamentoBtn: {
+    marginBottom: spacing.xs,
+  },
+  cruzamentoHint: {
+    fontFamily: fonts.regular,
+    fontSize: 11,
+    color: colors.gray600,
+    marginBottom: spacing.md,
+  },
   columnWrapper: {
     gap: spacing.sm,
     marginBottom: spacing.sm,
