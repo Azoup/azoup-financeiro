@@ -30,6 +30,7 @@ export function buildClientsListExport(
   items: ClienteListItem[],
   opts: { search: string; situacao: ClienteSituacaoFiltro; sortLabel: string; rangeLabel?: string },
 ): ExportReportPayload {
+  const comMotivo = opts.situacao === 'cancelados' || items.some((c) => c.cancelado);
   const columns = [
     'Cliente',
     'Empresa',
@@ -38,6 +39,7 @@ export function buildClientsListExport(
     'Segmento',
     'Mensalidade',
     'Situação',
+    ...(comMotivo ? ['Motivo cancelamento'] : []),
     'Contatos',
     'Cadastro',
   ];
@@ -49,6 +51,7 @@ export function buildClientsListExport(
     c.segmento_cliente?.nome ?? c.segmento_cliente_codigo ?? '',
     formatBRL(c.valor_mensalidade),
     c.cancelado ? 'Cancelado' : 'Ativo',
+    ...(comMotivo ? [c.ultima_justificativa_cancelamento?.trim() || '—'] : []),
     String(c.contatos_count ?? 0),
     formatDateTimeBRFromISO(c.created_at) || '',
   ]);
@@ -61,6 +64,7 @@ export function buildClientsListExport(
     c.segmento_cliente?.nome ?? c.segmento_cliente_codigo ?? '',
     Number(c.valor_mensalidade) || 0,
     c.cancelado ? 'Cancelado' : 'Ativo',
+    ...(comMotivo ? [c.ultima_justificativa_cancelamento?.trim() || '—'] : []),
     Number(c.contatos_count) || 0,
     formatDateTimeBRFromISO(c.created_at) || '',
   ]);

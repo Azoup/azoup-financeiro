@@ -154,6 +154,33 @@ async function fetchUltimaJustificativaCancelamentoCliente(clienteId: string): P
   return t || null;
 }
 
+/** Última justificativa por cliente (para listagem de cancelados). */
+async function fetchUltimasJustificativasCancelamentoClientes(
+  clienteIds: string[],
+): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  const ids = [...new Set(clienteIds.filter(Boolean))];
+  if (!ids.length) return map;
+
+  const { data, error } = await supabase
+    .from('justificativas_cancelamento_cliente')
+    .select('cliente_id, texto, created_at')
+    .in('cliente_id', ids)
+    .order('created_at', { ascending: false });
+  if (error) return map;
+
+  for (const row of (data ?? []) as {
+    cliente_id: string;
+    texto: string;
+    created_at: string;
+  }[]) {
+    if (map.has(row.cliente_id)) continue;
+    const t = row.texto?.trim();
+    if (t) map.set(row.cliente_id, t);
+  }
+  return map;
+}
+
 async function insertJustificativaCancelamentoCliente(
   userId: string,
   clienteId: string,
@@ -205,10 +232,17 @@ export async function fetchClientsPage(params: ClientesListQuery & {
   })[];
 
   const nomeMap = await getSegmentoNomePorCodigo();
-  const items: ClienteListItem[] = rows.map((row) => ({
-    ...enrichClienteSegmento(mapDbRowToClienteListItem(row), nomeMap),
-    contatos_count: mapContatoCount(row),
-  }));
+  const canceladosIds = rows.filter((r) => isClienteCancelado(r)).map((r) => r.id);
+  const justifMap = await fetchUltimasJustificativasCancelamentoClientes(canceladosIds);
+
+  const items: ClienteListItem[] = rows.map((row) => {
+    const base = enrichClienteSegmento(mapDbRowToClienteListItem(row), nomeMap);
+    return {
+      ...base,
+      contatos_count: mapContatoCount(row),
+      ultima_justificativa_cancelamento: justifMap.get(row.id) ?? null,
+    };
+  });
 
   const totalCount = count ?? 0;
   const hasMore = from + items.length < totalCount;

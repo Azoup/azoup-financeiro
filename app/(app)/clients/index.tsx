@@ -225,6 +225,14 @@ export default function ClientsListScreen() {
             </Text>
           </View>
           <Text style={styles.empresa}>{item.nome_empresa || '—'}</Text>
+          {item.cancelado ? (
+            <Text style={styles.motivoCancel} numberOfLines={3}>
+              Motivo:{' '}
+              {item.ultima_justificativa_cancelamento?.trim()
+                ? item.ultima_justificativa_cancelamento.trim()
+                : '—'}
+            </Text>
+          ) : null}
           <View style={styles.meta}>
             <Text style={styles.metaText}>Doc. {item.documento}</Text>
             {item.cnpj?.trim() ? (
@@ -628,6 +636,13 @@ const styles = StyleSheet.create({
     marginTop: spacing.xs,
     fontSize: 14,
     color: colors.gray600,
+  },
+  motivoCancel: {
+    marginTop: spacing.sm,
+    fontSize: 13,
+    lineHeight: 18,
+    color: colors.danger,
+    fontWeight: '500',
   },
   meta: {
     flexDirection: 'row',
