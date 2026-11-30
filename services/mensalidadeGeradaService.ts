@@ -810,7 +810,8 @@ export async function registrarPagamentoMensalidadeGerada(
 ): Promise<void> {
   const payCent = cents(input.valor_pago);
   const descCent = cents(input.desconto ?? 0);
-  if (payCent < 0 || descCent < 0) throw new Error('Valores inválidos.');
+  const jurosCent = cents(input.juros ?? 0);
+  if (payCent < 0 || descCent < 0 || jurosCent < 0) throw new Error('Valores inválidos.');
   if (payCent <= 0 && descCent <= 0) throw new Error('Informe o valor pago e/ou o desconto.');
 
   const { data: b, error: e0 } = await supabase
@@ -833,36 +834,65 @@ export async function registrarPagamentoMensalidadeGerada(
   if (descCent > 0) {
     obsParts.push(`Desconto na baixa: R$ ${(descCent / 100).toFixed(2).replace('.', ',')}`);
   }
+  if (jurosCent > 0) {
+    obsParts.push(`Juros na baixa: R$ ${(jurosCent / 100).toFixed(2).replace('.', ',')}`);
+  }
   const obsFinal = obsParts.join(' · ') || null;
 
   if (payCent > 0) {
-    const { error: e1 } = await supabase.from('pagamentos_mensalidades').insert({
+    const payRow: Record<string, unknown> = {
       mensalidade_id: mensalidadeId,
       valor_pago: input.valor_pago,
       data_pagamento: input.data_pagamento,
       forma_pagamento: input.forma_pagamento.trim(),
       observacao: obsFinal,
       usuario_id: userId,
-    });
-    if (e1) throw new Error(e1.message);
+    };
+    if (jurosCent > 0) payRow.juros = input.juros;
+    const { error: e1 } = await supabase.from('pagamentos_mensalidades').insert(payRow);
+    if (e1 && jurosCent > 0 && /juros|column|schema cache/i.test(e1.message)) {
+      const { error: e1b } = await supabase.from('pagamentos_mensalidades').insert({
+        mensalidade_id: mensalidadeId,
+        valor_pago: input.valor_pago,
+        data_pagamento: input.data_pagamento,
+        forma_pagamento: input.forma_pagamento.trim(),
+        observacao: obsFinal,
+        usuario_id: userId,
+      });
+      if (e1b) throw new Error(e1b.message);
+    } else if (e1) {
+      throw new Error(e1.message);
+    }
   }
 
   const novoPagoReais = (cents(row.valor_pago) + payCent) / 100;
   const novoDescontoReais = (descontoCent(row) + descCent) / 100;
+  const novoJurosReais = (cents(row.juros ?? 0) + jurosCent) / 100;
   const st = nextDbStatusAfterPay(row.valor, novoPagoReais, novoDescontoReais);
 
-  const { error: e2 } = await supabase
+  const updateRow: Record<string, unknown> = {
+    valor_pago: novoPagoReais,
+    desconto: novoDescontoReais,
+    data_pagamento: input.data_pagamento,
+    forma_pagamento: input.forma_pagamento.trim(),
+    observacao_pagamento: obsFinal,
+    status: st,
+  };
+  if (jurosCent > 0) updateRow.juros = novoJurosReais;
+
+  let { error: e2 } = await supabase
     .from('mensalidades')
-    .update({
-      valor_pago: novoPagoReais,
-      desconto: novoDescontoReais,
-      data_pagamento: input.data_pagamento,
-      forma_pagamento: input.forma_pagamento.trim(),
-      observacao_pagamento: obsFinal,
-      status: st,
-    })
+    .update(updateRow)
     .eq('id', mensalidadeId)
     .eq('user_id', userId);
+  if (e2 && jurosCent > 0 && /juros|column|schema cache/i.test(e2.message)) {
+    delete updateRow.juros;
+    ({ error: e2 } = await supabase
+      .from('mensalidades')
+      .update(updateRow)
+      .eq('id', mensalidadeId)
+      .eq('user_id', userId));
+  }
   if (e2) throw new Error(e2.message);
 
   // Inclui 'erro': baixa manual não pode deixar o carnê em "Erro Sicoob" com mensalidade paga
@@ -953,18 +983,28 @@ export async function estornarPagamentoMensalidadeGerada(
   if (eDel) throw new Error(eDel.message);
 
   const st = statusAbertoPorVencimento(row.data_vencimento);
-  const { error: e2 } = await supabase
+  const estornoUpdate: Record<string, unknown> = {
+    valor_pago: 0,
+    desconto: 0,
+    juros: 0,
+    data_pagamento: null,
+    forma_pagamento: null,
+    observacao_pagamento: null,
+    status: st,
+  };
+  let { error: e2 } = await supabase
     .from('mensalidades')
-    .update({
-      valor_pago: 0,
-      desconto: 0,
-      data_pagamento: null,
-      forma_pagamento: null,
-      observacao_pagamento: null,
-      status: st,
-    })
+    .update(estornoUpdate)
     .eq('id', mensalidadeId)
     .eq('user_id', userId);
+  if (e2 && /juros|column|schema cache/i.test(e2.message)) {
+    delete estornoUpdate.juros;
+    ({ error: e2 } = await supabase
+      .from('mensalidades')
+      .update(estornoUpdate)
+      .eq('id', mensalidadeId)
+      .eq('user_id', userId));
+  }
   if (e2) throw new Error(e2.message);
 
   await reabrirBoletosMensalidadeAposEstorno(userId, mensalidadeId);

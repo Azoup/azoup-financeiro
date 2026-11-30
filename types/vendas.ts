@@ -40,6 +40,8 @@ export interface ParcelaVenda {
   valor_pago: number;
   /** Abatimento acumulado na baixa (quita com valor_pago + desconto >= valor). */
   desconto?: number;
+  /** Juros/multa recebidos na baixa (além do valor da parcela). */
+  juros?: number;
   data_vencimento: string;
   status: ParcelaVendaStatus;
   forma_pagamento_id: string;
@@ -130,6 +132,8 @@ export interface RegistrarPagamentoInput {
   valor_pago: number;
   /** Desconto concedido nesta baixa (opcional; aplicado nas parcelas alocadas). */
   desconto?: number;
+  /** Juros/multa cobrados nesta baixa (somam ao valor recebido). */
+  juros?: number;
   observacao: string;
   /** Banco do recebimento (obrigatório na UI de baixa — PIX/Sicoob/C6). */
   banco_recebimento?: 'sicoob' | 'c6' | null;

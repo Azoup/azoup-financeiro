@@ -856,6 +856,7 @@ export default function ContasReceberScreen() {
     data_pagamento: string;
     valor_pago: number;
     desconto?: number;
+    juros?: number;
     forma_pagamento: string;
     observacao: string;
   }) => {
@@ -874,6 +875,7 @@ export default function ContasReceberScreen() {
     data_pagamento: string;
     valor_pago: number;
     desconto?: number;
+    juros?: number;
     observacao: string;
     banco_recebimento: 'sicoob' | 'c6';
   }) => {

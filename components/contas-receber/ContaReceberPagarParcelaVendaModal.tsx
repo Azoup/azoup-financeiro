@@ -19,6 +19,7 @@ type Props = {
     data_pagamento: string;
     valor_pago: number;
     desconto?: number;
+    juros?: number;
     observacao: string;
     banco_recebimento: 'sicoob' | 'c6';
   }) => Promise<void>;
@@ -35,6 +36,7 @@ export function ContaReceberPagarParcelaVendaModal({
   const [dataPag, setDataPag] = useState<Date | null>(() => new Date());
   const [valorMask, setValorMask] = useState('');
   const [descontoMask, setDescontoMask] = useState('');
+  const [jurosMask, setJurosMask] = useState('');
   const [obs, setObs] = useState('');
   const [bancoRecebimento, setBancoRecebimento] = useState<'sicoob' | 'c6'>('sicoob');
   const [loading, setLoading] = useState(false);
@@ -44,6 +46,7 @@ export function ContaReceberPagarParcelaVendaModal({
     setDataPag(new Date());
     setValorMask('');
     setDescontoMask('');
+    setJurosMask('');
     setObs('');
     setBancoRecebimento('sicoob');
   }, []);
@@ -54,12 +57,15 @@ export function ContaReceberPagarParcelaVendaModal({
 
   const valorNum = parseBRLMasked(valorMask) ?? 0;
   const descontoNum = parseBRLMasked(descontoMask) ?? 0;
+  const jurosNum = parseBRLMasked(jurosMask) ?? 0;
   const saldoCent = reaisParaCentavos(saldoMax);
   const somaCent = reaisParaCentavos(valorNum) + reaisParaCentavos(descontoNum);
+  const totalRecebidoCent = reaisParaCentavos(valorNum) + reaisParaCentavos(jurosNum);
   const valorOk =
     somaCent > 0 &&
     reaisParaCentavos(valorNum) >= 0 &&
     reaisParaCentavos(descontoNum) >= 0 &&
+    reaisParaCentavos(jurosNum) >= 0 &&
     somaCent <= saldoCent;
 
   const onChangeDesconto = (mask: string) => {
@@ -89,6 +95,7 @@ export function ContaReceberPagarParcelaVendaModal({
         data_pagamento: toISODate(dataPag),
         valor_pago: valorNum,
         desconto: descontoNum > 0 ? descontoNum : undefined,
+        juros: jurosNum > 0 ? jurosNum : undefined,
         observacao: obs,
         banco_recebimento: bancoEscolhido,
       });
@@ -153,7 +160,17 @@ export function ContaReceberPagarParcelaVendaModal({
                 placeholder="R$ 0,00"
                 placeholderTextColor={colors.gray400}
               />
-              <Text style={styles.label}>Valor pago</Text>
+              <Text style={styles.label}>Juros (opcional)</Text>
+              <MaskInput
+                style={styles.input}
+                value={jurosMask}
+                onChangeText={setJurosMask}
+                mask={Masks.BRL_CURRENCY}
+                keyboardType="numeric"
+                placeholder="R$ 0,00"
+                placeholderTextColor={colors.gray400}
+              />
+              <Text style={styles.label}>Valor pago (do título)</Text>
               <MaskInput
                 style={styles.input}
                 value={valorMask}
@@ -163,9 +180,13 @@ export function ContaReceberPagarParcelaVendaModal({
                 placeholder={formatBRL(saldoMax)}
                 placeholderTextColor={colors.gray400}
               />
-              {descontoNum > 0 ? (
+              {descontoNum > 0 || jurosNum > 0 ? (
                 <Text style={styles.hintLiq}>
-                  Líquido desta baixa: {formatBRL(valorNum)} · abate {formatBRL(descontoNum)} do saldo
+                  {descontoNum > 0 ? `Abate ${formatBRL(descontoNum)} do saldo · ` : ''}
+                  Total recebido: {formatBRL(totalRecebidoCent / 100)}
+                  {jurosNum > 0
+                    ? ` (título ${formatBRL(valorNum)} + juros ${formatBRL(jurosNum)})`
+                    : ''}
                 </Text>
               ) : null}
               <Text style={styles.label}>Observação (opcional)</Text>
@@ -183,13 +204,25 @@ export function ContaReceberPagarParcelaVendaModal({
             <View>
               <Text style={styles.revTitle}>Confirme os dados</Text>
               <View style={styles.revRow}>
-                <Text style={styles.revLab}>Valor pago</Text>
+                <Text style={styles.revLab}>Valor do título</Text>
                 <Text style={styles.revVal}>{formatBRL(valorNum)}</Text>
               </View>
               {descontoNum > 0 ? (
                 <View style={styles.revRow}>
                   <Text style={styles.revLab}>Desconto</Text>
                   <Text style={styles.revVal}>{formatBRL(descontoNum)}</Text>
+                </View>
+              ) : null}
+              {jurosNum > 0 ? (
+                <View style={styles.revRow}>
+                  <Text style={styles.revLab}>Juros</Text>
+                  <Text style={styles.revVal}>{formatBRL(jurosNum)}</Text>
+                </View>
+              ) : null}
+              {jurosNum > 0 ? (
+                <View style={styles.revRow}>
+                  <Text style={styles.revLab}>Total recebido</Text>
+                  <Text style={styles.revVal}>{formatBRL(totalRecebidoCent / 100)}</Text>
                 </View>
               ) : null}
               <View style={styles.revRow}>

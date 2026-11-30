@@ -1234,6 +1234,7 @@ type TituloFinanceiroRel = {
   data_pagamento?: string | null;
   valor_pago?: number | null;
   desconto?: number | null;
+  juros?: number | null;
 };
 
 type BoletoConsulta = BoletoParcelaVendaRow & {
@@ -1255,6 +1256,7 @@ async function hidratarContasReceber(userId: string, brutos: BoletoConsulta[]): 
   const dataPagamentoParcela = new Map<string, string>();
   const valorPagoTitulo = new Map<string, number>();
   const descontoTitulo = new Map<string, number>();
+  const jurosTitulo = new Map<string, number>();
   const clientePorMensalidade = new Map<string, string>();
   const clientePorVenda = new Map<string, string>();
 
@@ -1269,6 +1271,7 @@ async function hidratarContasReceber(userId: string, brutos: BoletoConsulta[]): 
       stMens.set(b.mensalidade_id, men.status);
       valorPagoTitulo.set(b.mensalidade_id, Number(men.valor_pago) || 0);
       descontoTitulo.set(b.mensalidade_id, Number(men.desconto) || 0);
+      jurosTitulo.set(b.mensalidade_id, Number(men.juros) || 0);
     } else if (b.mensalidade_id) mensalidadeSemStatus.push(b.mensalidade_id);
     if (b.mensalidade_id && men?.data_pagamento) {
       dataPagamentoMens.set(b.mensalidade_id, String(men.data_pagamento).slice(0, 10));
@@ -1278,6 +1281,7 @@ async function hidratarContasReceber(userId: string, brutos: BoletoConsulta[]): 
       stParcela.set(b.parcela_id, parc.status);
       valorPagoTitulo.set(b.parcela_id, Number(parc.valor_pago) || 0);
       descontoTitulo.set(b.parcela_id, Number(parc.desconto) || 0);
+      jurosTitulo.set(b.parcela_id, Number(parc.juros) || 0);
     } else if (b.parcela_id) parcelaSemStatus.push(b.parcela_id);
     if (b.venda_id && !b.mensalidade_id) vendaSemCliente.push(b.venda_id);
   }
@@ -1285,7 +1289,7 @@ async function hidratarContasReceber(userId: string, brutos: BoletoConsulta[]): 
   const parcs = await selectInChunks(parcelaSemStatus, async (slice) => {
     const { data, error } = await supabase
       .from('parcelas_venda')
-      .select('id, status, valor_pago, desconto')
+      .select('id, status, valor_pago, desconto, juros')
       .in('id', slice);
     if (error) throw new Error(error.message);
     return (data ?? []) as {
@@ -1293,12 +1297,14 @@ async function hidratarContasReceber(userId: string, brutos: BoletoConsulta[]): 
       status: string;
       valor_pago?: number;
       desconto?: number;
+      juros?: number;
     }[];
   });
   for (const p of parcs) {
     stParcela.set(p.id, p.status);
     valorPagoTitulo.set(p.id, Number(p.valor_pago) || 0);
     descontoTitulo.set(p.id, Number(p.desconto) || 0);
+    jurosTitulo.set(p.id, Number(p.juros) || 0);
   }
 
   // Data de pagamento das parcelas de venda (pagamentos_venda → pagamento_parcelas).
@@ -1336,7 +1342,7 @@ async function hidratarContasReceber(userId: string, brutos: BoletoConsulta[]): 
   const mens = await selectInChunks(mensalidadeSemStatus, async (slice) => {
     const { data, error } = await supabase
       .from('mensalidades')
-      .select('id, status, cliente_id, data_pagamento, valor_pago, desconto')
+      .select('id, status, cliente_id, data_pagamento, valor_pago, desconto, juros')
       .in('id', slice);
     if (error) throw new Error(error.message);
     return (data ?? []) as {
@@ -1346,6 +1352,7 @@ async function hidratarContasReceber(userId: string, brutos: BoletoConsulta[]): 
       data_pagamento: string | null;
       valor_pago?: number;
       desconto?: number;
+      juros?: number;
     }[];
   });
   for (const m of mens) {
@@ -1353,6 +1360,7 @@ async function hidratarContasReceber(userId: string, brutos: BoletoConsulta[]): 
     clientePorMensalidade.set(m.id, m.cliente_id);
     valorPagoTitulo.set(m.id, Number(m.valor_pago) || 0);
     descontoTitulo.set(m.id, Number(m.desconto) || 0);
+    jurosTitulo.set(m.id, Number(m.juros) || 0);
     if (m.data_pagamento) dataPagamentoMens.set(m.id, String(m.data_pagamento).slice(0, 10));
   }
 
@@ -1481,6 +1489,7 @@ async function hidratarContasReceber(userId: string, brutos: BoletoConsulta[]): 
     const tituloId = isMen ? boleto.mensalidade_id : boleto.parcela_id;
     const valorPago = tituloId ? valorPagoTitulo.get(tituloId) ?? 0 : 0;
     const desconto = tituloId ? descontoTitulo.get(tituloId) ?? 0 : 0;
+    const juros = tituloId ? jurosTitulo.get(tituloId) ?? 0 : 0;
     const tituloPago =
       boleto.status_registro === 'pago' ||
       status === 'pago' ||
@@ -1544,6 +1553,7 @@ async function hidratarContasReceber(userId: string, brutos: BoletoConsulta[]): 
       data_pagamento: dataPagamento,
       valor_pago: valorPago,
       desconto,
+      juros,
       segmento_codigo: seg?.codigo ?? null,
       segmento_nome: seg?.nome ?? null,
     };
@@ -1585,12 +1595,13 @@ type ChaveLista = {
   parcelas_venda?: TituloFinanceiroRel | TituloFinanceiroRel[] | null;
 };
 
-/** Valor efetivamente recebido: valor_pago do título; fallback no valor do documento. */
+/** Valor efetivamente recebido: valor_pago + juros do título; fallback no valor do documento. */
 function valorRecebidoChave(row: ChaveLista, lado: 'mensalidade' | 'venda'): number {
   const rel =
     lado === 'venda' ? umRelacionado(row.parcelas_venda) : umRelacionado(row.mensalidades);
   const pago = Number(rel?.valor_pago) || 0;
-  if (pago > 0) return pago;
+  const juros = Number(rel?.juros) || 0;
+  if (pago > 0 || juros > 0) return pago + juros;
   return Number(row.valor_documento) || 0;
 }
 
@@ -1612,10 +1623,10 @@ async function listarChavesPagas(
   const rel = lado === 'venda' ? 'parcelas_venda.status' : 'mensalidades.status';
   const select =
     lado === 'venda'
-      ? `id, pagador_nome, data_vencimento, valor_documento, parcelas_venda!inner(status, valor_pago, desconto)${
+      ? `id, pagador_nome, data_vencimento, valor_documento, parcelas_venda!inner(status, valor_pago, desconto, juros)${
           segmento ? ', vendas!inner(clientes!inner(segmento_cliente_codigo))' : ''
         }`
-      : `id, pagador_nome, data_vencimento, valor_documento, mensalidades!inner(status, valor_pago, desconto${
+      : `id, pagador_nome, data_vencimento, valor_documento, mensalidades!inner(status, valor_pago, desconto, juros${
           segmento ? ', clientes!inner(segmento_cliente_codigo)' : ''
         })`;
 
@@ -1733,7 +1744,7 @@ async function buscarBoletosPorIds(userId: string, ids: string[]): Promise<Bolet
   const { data, error } = await supabase
     .from('boletos_parcela_venda')
     .select(
-      '*, mensalidades(status, cliente_id, data_pagamento, valor_pago, desconto), parcelas_venda(status, valor_pago, desconto)',
+      '*, mensalidades(status, cliente_id, data_pagamento, valor_pago, desconto, juros), parcelas_venda(status, valor_pago, desconto, juros)',
     )
     .eq('user_id', userId)
     .in('id', ids);

@@ -21,6 +21,7 @@ type Props = {
     data_pagamento: string;
     valor_pago: number;
     desconto?: number;
+    juros?: number;
     forma_pagamento: string;
     observacao: string;
   }) => Promise<void>;
@@ -31,6 +32,7 @@ export function MarcarPagamentoMensalidadeGeradaModal({ visible, registro, onClo
   const [dataPag, setDataPag] = useState<Date | null>(() => new Date());
   const [valorMask, setValorMask] = useState('');
   const [descontoMask, setDescontoMask] = useState('');
+  const [jurosMask, setJurosMask] = useState('');
   const [formaNome, setFormaNome] = useState('');
   const [obs, setObs] = useState('');
   const [formas, setFormas] = useState<FormaPagamento[]>([]);
@@ -41,6 +43,7 @@ export function MarcarPagamentoMensalidadeGeradaModal({ visible, registro, onClo
     setDataPag(new Date());
     setValorMask('');
     setDescontoMask('');
+    setJurosMask('');
     setFormaNome('');
     setObs('');
   }, []);
@@ -67,12 +70,15 @@ export function MarcarPagamentoMensalidadeGeradaModal({ visible, registro, onClo
 
   const valorNum = parseBRLMasked(valorMask) ?? 0;
   const descontoNum = parseBRLMasked(descontoMask) ?? 0;
+  const jurosNum = parseBRLMasked(jurosMask) ?? 0;
   const somaCent = reaisParaCentavos(valorNum) + reaisParaCentavos(descontoNum);
   const saldoCent = reaisParaCentavos(saldo);
+  const totalRecebidoCent = reaisParaCentavos(valorNum) + reaisParaCentavos(jurosNum);
   const valorOk =
     somaCent > 0 &&
     reaisParaCentavos(descontoNum) >= 0 &&
     reaisParaCentavos(valorNum) >= 0 &&
+    reaisParaCentavos(jurosNum) >= 0 &&
     somaCent <= saldoCent;
   const formaOk = formaNome.trim().length > 0;
 
@@ -87,7 +93,7 @@ export function MarcarPagamentoMensalidadeGeradaModal({ visible, registro, onClo
     if (!valorOk || !formaOk) {
       Toast.show({
         type: 'error',
-        text1: 'Preencha valor/desconto e forma de pagamento corretamente.',
+        text1: 'Preencha valor/desconto/juros e forma de pagamento corretamente.',
       });
       return;
     }
@@ -102,6 +108,7 @@ export function MarcarPagamentoMensalidadeGeradaModal({ visible, registro, onClo
         data_pagamento: toISODate(dataPag),
         valor_pago: valorNum,
         desconto: descontoNum > 0 ? descontoNum : undefined,
+        juros: jurosNum > 0 ? jurosNum : undefined,
         forma_pagamento: formaNome.trim(),
         observacao: obs,
       });
@@ -144,7 +151,17 @@ export function MarcarPagamentoMensalidadeGeradaModal({ visible, registro, onClo
                 placeholder="R$ 0,00"
                 placeholderTextColor={colors.gray400}
               />
-              <Text style={styles.label}>Valor pago</Text>
+              <Text style={styles.label}>Juros (opcional)</Text>
+              <MaskInput
+                style={styles.input}
+                value={jurosMask}
+                onChangeText={setJurosMask}
+                mask={Masks.BRL_CURRENCY}
+                keyboardType="numeric"
+                placeholder="R$ 0,00"
+                placeholderTextColor={colors.gray400}
+              />
+              <Text style={styles.label}>Valor pago (do título)</Text>
               <MaskInput
                 style={styles.input}
                 value={valorMask}
@@ -154,9 +171,13 @@ export function MarcarPagamentoMensalidadeGeradaModal({ visible, registro, onClo
                 placeholder={formatBRL(saldo)}
                 placeholderTextColor={colors.gray400}
               />
-              {descontoNum > 0 ? (
+              {descontoNum > 0 || jurosNum > 0 ? (
                 <Text style={styles.hintLiq}>
-                  Líquido desta baixa: {formatBRL(valorNum)} · abate {formatBRL(descontoNum)} do saldo
+                  {descontoNum > 0
+                    ? `Abate ${formatBRL(descontoNum)} do saldo · `
+                    : ''}
+                  Total recebido: {formatBRL(totalRecebidoCent / 100)}
+                  {jurosNum > 0 ? ` (título ${formatBRL(valorNum)} + juros ${formatBRL(jurosNum)})` : ''}
                 </Text>
               ) : null}
               <Text style={styles.label}>Forma de pagamento</Text>
@@ -198,13 +219,25 @@ export function MarcarPagamentoMensalidadeGeradaModal({ visible, registro, onClo
             <View>
               <Text style={styles.revTitle}>Confirme os dados</Text>
               <View style={styles.revRow}>
-                <Text style={styles.revLab}>Valor pago</Text>
+                <Text style={styles.revLab}>Valor do título</Text>
                 <Text style={styles.revVal}>{formatBRL(valorNum)}</Text>
               </View>
               {descontoNum > 0 ? (
                 <View style={styles.revRow}>
                   <Text style={styles.revLab}>Desconto</Text>
                   <Text style={styles.revVal}>{formatBRL(descontoNum)}</Text>
+                </View>
+              ) : null}
+              {jurosNum > 0 ? (
+                <View style={styles.revRow}>
+                  <Text style={styles.revLab}>Juros</Text>
+                  <Text style={styles.revVal}>{formatBRL(jurosNum)}</Text>
+                </View>
+              ) : null}
+              {jurosNum > 0 ? (
+                <View style={styles.revRow}>
+                  <Text style={styles.revLab}>Total recebido</Text>
+                  <Text style={styles.revVal}>{formatBRL(totalRecebidoCent / 100)}</Text>
                 </View>
               ) : null}
               <View style={styles.revRow}>

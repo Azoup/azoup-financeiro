@@ -555,7 +555,8 @@ export async function registrarPagamentoVenda(
 ): Promise<void> {
   const valorCent = reaisParaCentavos(input.valor_pago);
   const descCent = reaisParaCentavos(input.desconto ?? 0);
-  if (valorCent < 0 || descCent < 0) throw new Error('Valores inválidos.');
+  const jurosCent = reaisParaCentavos(input.juros ?? 0);
+  if (valorCent < 0 || descCent < 0 || jurosCent < 0) throw new Error('Valores inválidos.');
   if (valorCent <= 0 && descCent <= 0) throw new Error('Informe o valor pago e/ou o desconto.');
 
   const { data: parcelas, error: e0 } = await supabase
@@ -605,10 +606,14 @@ export async function registrarPagamentoVenda(
 
   if (!aloc.length) throw new Error('Nenhuma parcela para aplicar a baixa.');
 
-  // Desconto desta baixa vai para a primeira parcela da alocação (fluxo de contas a receber = 1 parcela).
+  // Desconto/juros desta baixa vão para a primeira parcela da alocação (fluxo Contas a receber = 1 parcela).
   const descPorParcela = new Map<string, number>();
+  const jurosPorParcela = new Map<string, number>();
   if (descCent > 0) {
     descPorParcela.set(aloc[0].parcela_id, descCent);
+  }
+  if (jurosCent > 0) {
+    jurosPorParcela.set(aloc[0].parcela_id, jurosCent);
   }
 
   for (const a of aloc) {
@@ -631,17 +636,21 @@ export async function registrarPagamentoVenda(
   if (descCent > 0) {
     obsParts.push(`Desconto na baixa: R$ ${(descCent / 100).toFixed(2).replace('.', ',')}`);
   }
+  if (jurosCent > 0) {
+    obsParts.push(`Juros na baixa: R$ ${(jurosCent / 100).toFixed(2).replace('.', ',')}`);
+  }
   const obsFinal = obsParts.join(' · ') || null;
 
   let pagamentoId: string | null = null;
   if (valorCent > 0) {
-    const basePay = {
+    const basePay: Record<string, unknown> = {
       venda_id: vendaId,
       user_id: userId,
       data_pagamento: input.data_pagamento,
       valor_pago: input.valor_pago,
       observacao: obsFinal,
     };
+    if (jurosCent > 0) basePay.juros = input.juros;
     let payIns: { id: string } | null = null;
     let e1: { message: string } | null = null;
     const withBanco = await supabase
@@ -651,15 +660,32 @@ export async function registrarPagamentoVenda(
       .single();
     if (
       withBanco.error &&
-      /banco_recebimento|column|schema cache/i.test(withBanco.error.message)
+      /banco_recebimento|juros|column|schema cache/i.test(withBanco.error.message)
     ) {
-      const fallback = await supabase
-        .from('pagamentos_venda')
-        .insert(basePay)
-        .select('id')
-        .single();
-      payIns = fallback.data as { id: string } | null;
-      e1 = fallback.error;
+      const slim = { ...basePay };
+      delete slim.juros;
+      if (/banco_recebimento/i.test(withBanco.error.message)) {
+        const fallback = await supabase.from('pagamentos_venda').insert(slim).select('id').single();
+        payIns = fallback.data as { id: string } | null;
+        e1 = fallback.error;
+      } else {
+        const fallback = await supabase
+          .from('pagamentos_venda')
+          .insert({ ...slim, banco_recebimento: bancoRec })
+          .select('id')
+          .single();
+        if (
+          fallback.error &&
+          /banco_recebimento|column|schema cache/i.test(fallback.error.message)
+        ) {
+          const fb2 = await supabase.from('pagamentos_venda').insert(slim).select('id').single();
+          payIns = fb2.data as { id: string } | null;
+          e1 = fb2.error;
+        } else {
+          payIns = fallback.data as { id: string } | null;
+          e1 = fallback.error;
+        }
+      }
     } else {
       payIns = withBanco.data as { id: string } | null;
       e1 = withBanco.error;
@@ -683,11 +709,12 @@ export async function registrarPagamentoVenda(
     }
   }
 
-  const touched = new Map<string, { payAdd: number; descAdd: number }>();
+  const touched = new Map<string, { payAdd: number; descAdd: number; jurosAdd: number }>();
   for (const a of aloc) {
-    const cur = touched.get(a.parcela_id) ?? { payAdd: 0, descAdd: 0 };
+    const cur = touched.get(a.parcela_id) ?? { payAdd: 0, descAdd: 0, jurosAdd: 0 };
     cur.payAdd += a.centavos;
     cur.descAdd += descPorParcela.get(a.parcela_id) ?? 0;
+    cur.jurosAdd += jurosPorParcela.get(a.parcela_id) ?? 0;
     touched.set(a.parcela_id, cur);
   }
 
@@ -696,12 +723,27 @@ export async function registrarPagamentoVenda(
     if (!p) continue;
     const novoPago = centavosParaReais(reaisParaCentavos(p.valor_pago) + delta.payAdd);
     const novoDesc = centavosParaReais(parcelaDescontoCent(p) + delta.descAdd);
+    const novoJuros = centavosParaReais(reaisParaCentavos(p.juros ?? 0) + delta.jurosAdd);
     const st = nextParcelaDbStatus(p.valor, novoPago, novoDesc);
-    const { error: eu } = await supabase
+    const parcUpdate: Record<string, unknown> = {
+      valor_pago: novoPago,
+      desconto: novoDesc,
+      status: st,
+    };
+    if (delta.jurosAdd > 0) parcUpdate.juros = novoJuros;
+    let { error: eu } = await supabase
       .from('parcelas_venda')
-      .update({ valor_pago: novoPago, desconto: novoDesc, status: st })
+      .update(parcUpdate)
       .eq('id', p.id)
       .eq('venda_id', vendaId);
+    if (eu && delta.jurosAdd > 0 && /juros|column|schema cache/i.test(eu.message)) {
+      delete parcUpdate.juros;
+      ({ error: eu } = await supabase
+        .from('parcelas_venda')
+        .update(parcUpdate)
+        .eq('id', p.id)
+        .eq('venda_id', vendaId));
+    }
     if (eu) throw new Error(eu.message);
 
     // Banco escolhido na baixa (PIX etc.) precisa refletir em Contas a receber (tipo_emissao),
@@ -733,6 +775,7 @@ export async function registrarPagamentoVenda(
       pagamento_id: pagamentoId,
       valor: input.valor_pago,
       desconto: input.desconto ?? 0,
+      juros: input.juros ?? 0,
       banco_recebimento: bancoRec,
       parcelas: aloc,
     },
@@ -818,11 +861,18 @@ export async function estornarPagamentoParcelaVenda(
   const stAberto: ParcelaVendaStatus =
     parc.data_vencimento < hoje ? 'atrasado' : 'pendente';
 
-  const { error: eUp } = await supabase
+  let { error: eUp } = await supabase
     .from('parcelas_venda')
-    .update({ valor_pago: 0, desconto: 0, status: stAberto })
+    .update({ valor_pago: 0, desconto: 0, juros: 0, status: stAberto })
     .eq('id', parcelaId)
     .eq('venda_id', parc.venda_id);
+  if (eUp && /juros|column|schema cache/i.test(eUp.message)) {
+    ({ error: eUp } = await supabase
+      .from('parcelas_venda')
+      .update({ valor_pago: 0, desconto: 0, status: stAberto })
+      .eq('id', parcelaId)
+      .eq('venda_id', parc.venda_id));
+  }
   if (eUp) throw new Error(eUp.message);
 
   const { data: bols } = await supabase
@@ -924,18 +974,19 @@ export async function fetchVendaFinanceiroStats(
   if (ids.length) {
     const { data: parcs, error: e2 } = await supabase
       .from('parcelas_venda')
-      .select('valor, valor_pago, desconto, data_vencimento, status')
+      .select('valor, valor_pago, desconto, juros, data_vencimento, status')
       .in('venda_id', ids);
     if (!e2 && parcs) {
       for (const p of parcs as {
         valor: number;
         valor_pago: number;
         desconto?: number;
+        juros?: number;
         data_vencimento: string;
         status: string;
       }[]) {
         const openCent = saldoParcelaAbertoCent(p);
-        totalRecebido += Number(p.valor_pago) || 0;
+        totalRecebido += (Number(p.valor_pago) || 0) + (Number(p.juros) || 0);
         totalPendente += centavosParaReais(openCent);
         if (p.status !== 'cancelado' && p.status !== 'pago' && p.data_vencimento < hoje && openCent > 0) {
           parcelasAtrasadas += 1;

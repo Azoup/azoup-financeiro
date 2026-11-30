@@ -73,7 +73,7 @@ export async function fetchDashboardOverview(
       .select('id, cancelado, ativo, data_cancelamento, mensalidade, segmento_cliente_codigo, tipo_cliente, emitente_nf_id'),
     supabase
       .from('mensalidades')
-      .select('valor, valor_pago, data_vencimento, status, cliente_id')
+      .select('valor, valor_pago, juros, data_vencimento, status, cliente_id')
       .eq('user_id', userId),
     supabase.from('vendas').select('id, status, valor_total, cliente_id').eq('user_id', userId),
     supabase
@@ -134,6 +134,7 @@ export async function fetchDashboardOverview(
   const mensRows = ((mensRes.data ?? []) as {
     valor: number;
     valor_pago: number;
+    juros?: number;
     data_vencimento: string;
     status: string;
     cliente_id?: string;
@@ -144,7 +145,7 @@ export async function fetchDashboardOverview(
     const vc = reaisParaCentavos(m.valor);
     const pc = reaisParaCentavos(m.valor_pago);
     const open = Math.max(0, vc - pc);
-    mensRecebido += Number(m.valor_pago) || 0;
+    mensRecebido += (Number(m.valor_pago) || 0) + (Number(m.juros) || 0);
     mensPendente += centavosParaReais(open);
     if (pc >= vc) {
       mensQuitadas += 1;

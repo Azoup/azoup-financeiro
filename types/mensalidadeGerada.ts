@@ -13,6 +13,8 @@ export interface MensalidadeGerada {
   valor_pago: number;
   /** Abatimento acumulado na baixa (quita com valor_pago + desconto >= valor). */
   desconto?: number;
+  /** Juros/multa recebidos na baixa (além do valor do título). */
+  juros?: number;
   data_vencimento: string;
   competencia: string | null;
   status: MensalidadeGeradaStatusDb;
@@ -44,6 +46,7 @@ export interface PagamentoMensalidadeGerada {
   id: string;
   mensalidade_id: string;
   valor_pago: number;
+  juros?: number;
   data_pagamento: string;
   forma_pagamento: string;
   observacao: string | null;
@@ -56,6 +59,8 @@ export interface RegistrarPagamentoMensalidadeGeradaInput {
   valor_pago: number;
   /** Desconto concedido nesta baixa (opcional). */
   desconto?: number;
+  /** Juros/multa cobrados nesta baixa (somam ao valor recebido). */
+  juros?: number;
   forma_pagamento: string;
   observacao: string;
 }
