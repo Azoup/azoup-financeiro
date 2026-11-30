@@ -164,80 +164,62 @@ export function buildAzoupClientesExport(
 
 export function buildAzoupCruzamentoExport(
   matches: AzoupCruzamentoMatch[],
-  opts: { totalAzoup: number; totalLocal: number },
+  opts: { totalAzoup: number; totalLocal: number; totalAzoupComCnpj: number },
 ): ExportReportPayload {
-  const criterioLabel = (c: AzoupCruzamentoMatch['criterio']) =>
-    c === 'cnpj' ? 'CNPJ' : c === 'email' ? 'E-mail' : 'Nome';
-
   const columns = [
-    'Cliente (sistema antigo)',
-    'Situação local',
-    'CNPJ local',
-    'Mensalidade local',
+    'CNPJ/CPF',
+    'Cliente Jessica',
+    'Situação Jessica',
+    'Mensalidade Jessica',
     'Cliente Azoup Web',
     'Status Azoup',
-    'Plano',
-    'Valor Web',
-    'CNPJ Web',
-    'Match',
+    'Plano Azoup',
+    'Valor Azoup',
   ];
 
   const rows = matches.map((m) => [
+    m.local.cnpj,
     m.local.nome,
     m.local.situacao,
-    m.local.cnpj,
     formatBRL(m.local.mensalidade),
     m.azoup.nome,
     m.azoup.status,
     m.azoup.plano,
     formatBRL(m.azoup.valor_centavos / 100),
-    m.azoup.cnpj,
-    criterioLabel(m.criterio),
   ]);
 
   const excelRows = matches.map((m) => [
+    m.local.cnpj,
     m.local.nome,
     m.local.situacao,
-    m.local.cnpj,
     Number(m.local.mensalidade) || 0,
     m.azoup.nome,
     m.azoup.status,
     m.azoup.plano,
     Number((m.azoup.valor_centavos / 100).toFixed(2)),
-    m.azoup.cnpj,
-    criterioLabel(m.criterio),
   ]);
 
   const ativos = matches.filter((m) => m.local.situacao === 'Ativo').length;
   const cancelados = matches.filter((m) => m.local.situacao === 'Cancelado').length;
+  const cnpjsUnicos = new Set(matches.map((m) => m.local.cnpj)).size;
 
   return {
-    title: 'Cruzamento Azoup Web × Sistema antigo',
+    title: 'CNPJs iguais — Azoup Web × Sistema Jessica',
     subtitle:
-      'Clientes presentes nos dois sistemas (saíram do antigo e estão no Azoup Web). Ativos e cancelados do cadastro local.',
+      'Somente documentos (CNPJ/CPF) iguais. Cadastro Jessica: ativos e cancelados.',
     sections: [
       kvSection('Resumo', [
         { label: 'Clientes Azoup Web', value: String(opts.totalAzoup) },
-        { label: 'Clientes locais (ativos + cancelados)', value: String(opts.totalLocal) },
-        { label: 'Presentes nos dois', value: String(matches.length) },
-        { label: 'Locais ativos no cruzamento', value: String(ativos) },
-        { label: 'Locais cancelados no cruzamento', value: String(cancelados) },
-        {
-          label: 'Match por CNPJ',
-          value: String(matches.filter((m) => m.criterio === 'cnpj').length),
-        },
-        {
-          label: 'Match por e-mail',
-          value: String(matches.filter((m) => m.criterio === 'email').length),
-        },
-        {
-          label: 'Match por nome',
-          value: String(matches.filter((m) => m.criterio === 'nome').length),
-        },
+        { label: 'Azoup Web com CNPJ/CPF', value: String(opts.totalAzoupComCnpj) },
+        { label: 'Clientes Jessica (ativos + cancelados)', value: String(opts.totalLocal) },
+        { label: 'CNPJs/CPFs em comum', value: String(cnpjsUnicos) },
+        { label: 'Pares encontrados', value: String(matches.length) },
+        { label: 'Jessica ativo no cruzamento', value: String(ativos) },
+        { label: 'Jessica cancelado no cruzamento', value: String(cancelados) },
       ]),
-      tableSection('Clientes nos dois sistemas', columns, rows),
+      tableSection('Lista — mesmo CNPJ/CPF nos dois sistemas', columns, rows),
     ],
-    sheets: [{ name: 'Cruzamento', columns, rows: excelRows }],
+    sheets: [{ name: 'CNPJs iguais', columns, rows: excelRows }],
   };
 }
 

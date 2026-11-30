@@ -233,10 +233,13 @@ export default function AzoupDashboardScreen() {
     try {
       const locais = await carregarLocaisAtivosECancelados(user.id);
       const matches = cruzarAzoupComLocais(data.clientes, locais);
+      const totalAzoupComCnpj = data.clientes.filter((c) =>
+        /^\d{11}$|^\d{14}$/.test(String(c.empresa_matriz_cnpj ?? '').replace(/\D/g, '')),
+      ).length;
       if (!matches.length) {
         Toast.show({
           type: 'info',
-          text1: 'Nenhum cliente em comum encontrado (CNPJ, e-mail ou nome).',
+          text1: 'Nenhum CNPJ/CPF em comum entre Azoup Web e o cadastro Jessica.',
         });
         return;
       }
@@ -244,11 +247,12 @@ export default function AzoupDashboardScreen() {
         buildAzoupCruzamentoExport(matches, {
           totalAzoup: data.clientes.length,
           totalLocal: locais.length,
+          totalAzoupComCnpj,
         }),
       );
       Toast.show({
         type: 'success',
-        text1: `PDF gerado · ${matches.length} cliente(s) nos dois sistemas.`,
+        text1: `PDF gerado · ${matches.length} com o mesmo CNPJ/CPF.`,
       });
     } catch (e) {
       Toast.show({ type: 'error', text1: (e as Error).message });
@@ -524,9 +528,7 @@ export default function AzoupDashboardScreen() {
           />
           <PrimaryButton
             title={
-              cruzandoPdf
-                ? 'Cruzando antigo × Web…'
-                : 'PDF: quem saiu do antigo p/ o Web'
+              cruzandoPdf ? 'Comparando CNPJs…' : 'PDF: CNPJs iguais (Azoup × Jessica)'
             }
             variant="secondary"
             loading={cruzandoPdf}
@@ -535,8 +537,8 @@ export default function AzoupDashboardScreen() {
             style={styles.cruzamentoBtn}
           />
           <Text style={styles.cruzamentoHint}>
-            Compara Azoup Web com clientes cadastrados (ativos e cancelados) por CNPJ, e-mail e
-            nome.
+            Compara só o CNPJ/CPF do Azoup Web com os clientes do Sistema Jessica (ativos e
+            cancelados) e baixa a lista dos iguais.
           </Text>
 
           <View style={styles.searchWrap}>

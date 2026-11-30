@@ -61,14 +61,21 @@ ${sectionsHtml}
 
 export async function exportReportPdf(payload: ExportReportPayload): Promise<void> {
   const html = buildReportHtml(payload);
-  const { uri } = await Print.printToFileAsync({ html });
   const name = `${slugFilename(payload.title)}.pdf`;
 
   if (Platform.OS === 'web' && typeof window !== 'undefined') {
-    window.open(uri, '_blank', 'noopener,noreferrer');
+    const { htmlParaPdfBlob } = await import('@/utils/htmlParaPdf');
+    const blob = await htmlParaPdfBlob(html);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.click();
+    URL.revokeObjectURL(url);
     return;
   }
 
+  const { uri } = await Print.printToFileAsync({ html });
   if (await Sharing.isAvailableAsync()) {
     await Sharing.shareAsync(uri, { mimeType: 'application/pdf', dialogTitle: name });
   }
