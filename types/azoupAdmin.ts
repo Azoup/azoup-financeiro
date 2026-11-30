@@ -35,6 +35,8 @@ export type AzoupClienteResumo = {
   empresa_matriz_nome: string | null;
   empresa_matriz_cnpj: string | null;
   pode_emitir_nf: boolean;
+  /** Cliente veio do sistema antigo (Asaas/legado) — marcado no painel Azoup. */
+  sistema_antigo?: boolean;
   endereco?: AzoupEnderecoResumo;
 };
 

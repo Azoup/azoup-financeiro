@@ -5,6 +5,7 @@ import { useAuth } from '@/context/AuthContext';
 import { useEmpresaFiltro } from '@/context/EmpresaFiltroContext';
 import { useDebounce } from '@/hooks/useDebounce';
 import { fetchAzoupDashboard } from '@/services/azoupAdminService';
+import { setAzoupClienteSistemaAntigo } from '@/services/azoupMarcadoresService';
 import { emitirNfseClienteAzoup } from '@/services/azoupNfseService';
 import { colors, radius, spacing } from '@/theme/colors';
 import { fonts } from '@/theme/typography';
@@ -22,14 +23,17 @@ import {
   Pressable,
   RefreshControl,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
 } from 'react-native';
+import Toast from 'react-native-toast-message';
 
 const CLIENTES_POR_PAGINA = 10;
 
 type StatusFiltro = 'todos' | AzoupStatusGrupo;
+type OrigemFiltro = 'todos' | 'sistema_antigo' | 'sistema_novo';
 
 const STATUS_OPTS: { id: StatusFiltro; label: string }[] = [
   { id: 'todos', label: 'Todos' },
@@ -38,6 +42,12 @@ const STATUS_OPTS: { id: StatusFiltro; label: string }[] = [
   { id: 'inadimplente', label: 'Inadimpl.' },
   { id: 'cancelada', label: 'Cancelados' },
   { id: 'outro', label: 'Outros' },
+];
+
+const ORIGEM_OPTS: { id: OrigemFiltro; label: string }[] = [
+  { id: 'todos', label: 'Todas origens' },
+  { id: 'sistema_antigo', label: 'Sistema antigo' },
+  { id: 'sistema_novo', label: 'Sistema novo' },
 ];
 
 function centavosParaReais(c: number) {
@@ -101,10 +111,12 @@ export default function AzoupDashboardScreen() {
   const [search, setSearch] = useState('');
   const debouncedSearch = useDebounce(search, 280);
   const [statusFilter, setStatusFilter] = useState<StatusFiltro>('todos');
+  const [origemFilter, setOrigemFilter] = useState<OrigemFiltro>('todos');
   const [pagina, setPagina] = useState(1);
   const [nfCliente, setNfCliente] = useState<AzoupClienteResumo | null>(null);
   const [nfLoading, setNfLoading] = useState(false);
   const [nfMsg, setNfMsg] = useState<string | null>(null);
+  const [marcandoId, setMarcandoId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     const d = await fetchAzoupDashboard();
@@ -148,6 +160,8 @@ export default function AzoupDashboardScreen() {
     const term = debouncedSearch.trim().toLowerCase();
     return list.filter((c) => {
       if (statusFilter !== 'todos' && c.status_grupo !== statusFilter) return false;
+      if (origemFilter === 'sistema_antigo' && !c.sistema_antigo) return false;
+      if (origemFilter === 'sistema_novo' && c.sistema_antigo) return false;
       if (!term) return true;
       const hay = [
         c.nome,
@@ -157,12 +171,13 @@ export default function AzoupDashboardScreen() {
         c.status_label,
         c.empresa_matriz_cnpj ?? '',
         c.empresa_matriz_nome ?? '',
+        c.sistema_antigo ? 'sistema antigo' : '',
       ]
         .join(' ')
         .toLowerCase();
       return hay.includes(term);
     });
-  }, [data?.clientes, debouncedSearch, statusFilter]);
+  }, [data?.clientes, debouncedSearch, statusFilter, origemFilter]);
 
   const totalPaginas = Math.max(1, Math.ceil(filteredClientes.length / CLIENTES_POR_PAGINA));
   const clientesPagina = useMemo(() => {
@@ -172,7 +187,35 @@ export default function AzoupDashboardScreen() {
 
   useEffect(() => {
     setPagina(1);
-  }, [debouncedSearch, statusFilter]);
+  }, [debouncedSearch, statusFilter, origemFilter]);
+
+  const onToggleSistemaAntigo = useCallback(
+    async (item: AzoupClienteResumo, next: boolean) => {
+      if (!user?.id) return;
+      setMarcandoId(item.id);
+      try {
+        await setAzoupClienteSistemaAntigo(user.id, item.id, next);
+        setData((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            clientes: prev.clientes.map((c) =>
+              c.id === item.id ? { ...c, sistema_antigo: next } : c,
+            ),
+          };
+        });
+        Toast.show({
+          type: 'success',
+          text1: next ? 'Marcado como sistema antigo.' : 'Marcação de sistema antigo removida.',
+        });
+      } catch (e) {
+        Toast.show({ type: 'error', text1: (e as Error).message });
+      } finally {
+        setMarcandoId(null);
+      }
+    },
+    [user?.id],
+  );
 
   useEffect(() => {
     setPagina((atual) => Math.min(atual, totalPaginas));
@@ -226,16 +269,25 @@ export default function AzoupDashboardScreen() {
     const liquido = centavosParaReais(item.valor_centavos);
     const bruto = centavosParaReais(item.valor_bruto_centavos);
     const temDesconto = item.desconto_centavos > 0 || bruto > liquido + 0.001;
+    const antigo = Boolean(item.sistema_antigo);
+    const salvando = marcandoId === item.id;
     return (
-      <Card style={styles.clienteCard} padded={false}>
+      <Card style={[styles.clienteCard, antigo && styles.clienteCardAntigo]} padded={false}>
         <View style={styles.clienteTop}>
           <Text style={styles.clienteNome} numberOfLines={2}>
             {item.nome}
           </Text>
-          <View style={[styles.statusTag, { backgroundColor: tone.bg }]}>
-            <Text style={[styles.statusTagTxt, { color: tone.fg }]} numberOfLines={1}>
-              {item.status_label}
-            </Text>
+          <View style={styles.tagsRow}>
+            <View style={[styles.statusTag, { backgroundColor: tone.bg }]}>
+              <Text style={[styles.statusTagTxt, { color: tone.fg }]} numberOfLines={1}>
+                {item.status_label}
+              </Text>
+            </View>
+            {antigo ? (
+              <View style={styles.antigoTag}>
+                <Text style={styles.antigoTagTxt}>Sistema antigo</Text>
+              </View>
+            ) : null}
           </View>
         </View>
         {item.plano_nome ? (
@@ -264,6 +316,18 @@ export default function AzoupDashboardScreen() {
             {item.telefone}
           </Text>
         ) : null}
+        <View style={styles.sistemaAntigoRow}>
+          <Text style={styles.sistemaAntigoLab} numberOfLines={1}>
+            Sistema antigo
+          </Text>
+          <Switch
+            value={antigo}
+            disabled={salvando || !user?.id}
+            onValueChange={(v) => void onToggleSistemaAntigo(item, v)}
+            trackColor={{ false: colors.gray200, true: 'rgba(230, 126, 34, 0.45)' }}
+            thumbColor={antigo ? colors.orange : colors.gray400}
+          />
+        </View>
         <Pressable
           style={[styles.nfBtn, !item.pode_emitir_nf && styles.nfBtnDisabled]}
           onPress={() => pedirEmitirNf(item)}
@@ -443,6 +507,20 @@ export default function AzoupDashboardScreen() {
                   key={o.id}
                   onPress={() => setStatusFilter(o.id)}
                   style={[styles.chip, active && styles.chipOn]}
+                >
+                  <Text style={[styles.chipTxt, active && styles.chipTxtOn]}>{o.label}</Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          <View style={styles.chipsRow}>
+            {ORIGEM_OPTS.map((o) => {
+              const active = origemFilter === o.id;
+              return (
+                <Pressable
+                  key={o.id}
+                  onPress={() => setOrigemFilter(o.id)}
+                  style={[styles.chip, active && styles.chipOrigemOn]}
                 >
                   <Text style={[styles.chipTxt, active && styles.chipTxtOn]}>{o.label}</Text>
                 </Pressable>
@@ -765,6 +843,10 @@ const styles = StyleSheet.create({
     backgroundColor: colors.petroleum,
     borderColor: colors.petroleum,
   },
+  chipOrigemOn: {
+    backgroundColor: colors.orange,
+    borderColor: colors.orange,
+  },
   chipTxt: {
     fontFamily: fonts.semibold,
     fontSize: 11,
@@ -780,6 +862,10 @@ const styles = StyleSheet.create({
     minWidth: 0,
     padding: spacing.sm,
   },
+  clienteCardAntigo: {
+    borderColor: 'rgba(230, 126, 34, 0.45)',
+    borderWidth: 1,
+  },
   clienteTop: {
     flexDirection: 'column',
     gap: 6,
@@ -791,6 +877,11 @@ const styles = StyleSheet.create({
     lineHeight: 17,
     color: colors.petroleum,
   },
+  tagsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 4,
+  },
   statusTag: {
     alignSelf: 'flex-start',
     paddingHorizontal: 6,
@@ -801,6 +892,31 @@ const styles = StyleSheet.create({
     fontFamily: fonts.bold,
     fontSize: 10,
     textTransform: 'capitalize',
+  },
+  antigoTag: {
+    alignSelf: 'flex-start',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: radius.sm,
+    backgroundColor: 'rgba(230, 126, 34, 0.15)',
+  },
+  antigoTagTxt: {
+    fontFamily: fonts.bold,
+    fontSize: 10,
+    color: colors.orangeDark,
+  },
+  sistemaAntigoRow: {
+    marginTop: spacing.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.xs,
+  },
+  sistemaAntigoLab: {
+    flex: 1,
+    fontFamily: fonts.semibold,
+    fontSize: 11,
+    color: colors.gray800,
   },
   clientePlano: {
     fontFamily: fonts.semibold,

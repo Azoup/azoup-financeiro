@@ -1,4 +1,5 @@
 import { supabase } from '@/lib/supabase';
+import { fetchAzoupSistemaAntigoIds } from '@/services/azoupMarcadoresService';
 import { nfeApiBaseUrl } from '@/services/nfeConfigService';
 import type { AzoupDashboardData } from '@/types/azoupAdmin';
 
@@ -12,13 +13,16 @@ export async function fetchAzoupDashboard(): Promise<AzoupDashboardData> {
     throw new Error('URL da API não configurada (use a mesma origem web ou EXPO_PUBLIC_NFE_API_URL).');
   }
 
-  const res = await fetch(`${base}/api/externo/azoup-dashboard`, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/json',
-    },
-  });
+  const [res, sistemaAntigoIds] = await Promise.all([
+    fetch(`${base}/api/externo/azoup-dashboard`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+      },
+    }),
+    fetchAzoupSistemaAntigoIds().catch(() => new Set<string>()),
+  ]);
 
   const body = (await res.json().catch(() => ({}))) as AzoupDashboardData & {
     success?: boolean;
@@ -50,6 +54,7 @@ export async function fetchAzoupDashboard(): Promise<AzoupDashboardData> {
       empresa_matriz_nome: c.empresa_matriz_nome ?? null,
       empresa_matriz_cnpj: c.empresa_matriz_cnpj ?? null,
       pode_emitir_nf: Boolean(c.pode_emitir_nf),
+      sistema_antigo: sistemaAntigoIds.has(String(c.id)),
     })),
   };
 }
