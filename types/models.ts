@@ -52,6 +52,8 @@ export interface Cliente {
   pdf_path: string | null;
   /** Quando true, cliente cancelado (não entra nos totais ativos do painel). Ausente = ativo. */
   cancelado?: boolean;
+  /** Data (ISO yyyy-mm-dd) em que o cliente foi marcado como cancelado no sistema. */
+  data_cancelamento?: string | null;
   /** Texto da última justificativa de cancelamento (lista de cancelados e detalhe). */
   ultima_justificativa_cancelamento?: string | null;
   /** true = com NF (nota fiscal); false = sem NF. Ausente até migration 014 = sem NF. */

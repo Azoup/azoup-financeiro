@@ -380,6 +380,16 @@ export default function ClientDetailScreen() {
       <Card style={styles.block}>
         <Text style={styles.h}>Dados principais</Text>
         <Row label="Situação" value={data.cancelado ? 'Cancelado' : 'Ativo'} />
+        {data.cancelado ? (
+          <Row
+            label="Data do cancelamento"
+            value={
+              data.data_cancelamento
+                ? formatBRDate(parseISODate(data.data_cancelamento)) || data.data_cancelamento
+                : '—'
+            }
+          />
+        ) : null}
         <Row label="Documento" value={data.documento} />
         <Row label="CNPJ" value={data.cnpj?.trim() || '—'} />
         <Row label="Inscrição estadual" value={data.inscricao_estadual?.trim() || '—'} />

@@ -226,12 +226,20 @@ export default function ClientsListScreen() {
           </View>
           <Text style={styles.empresa}>{item.nome_empresa || '—'}</Text>
           {item.cancelado ? (
-            <Text style={styles.motivoCancel} numberOfLines={3}>
-              Motivo:{' '}
-              {item.ultima_justificativa_cancelamento?.trim()
-                ? item.ultima_justificativa_cancelamento.trim()
-                : '—'}
-            </Text>
+            <>
+              <Text style={styles.motivoCancel} numberOfLines={1}>
+                Cancelado em:{' '}
+                {item.data_cancelamento
+                  ? formatBRDate(parseISODate(item.data_cancelamento)) || item.data_cancelamento
+                  : '—'}
+              </Text>
+              <Text style={styles.motivoCancel} numberOfLines={3}>
+                Motivo:{' '}
+                {item.ultima_justificativa_cancelamento?.trim()
+                  ? item.ultima_justificativa_cancelamento.trim()
+                  : '—'}
+              </Text>
+            </>
           ) : null}
           <View style={styles.meta}>
             <Text style={styles.metaText}>Doc. {item.documento}</Text>

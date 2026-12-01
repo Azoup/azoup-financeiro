@@ -40,7 +40,7 @@ export function buildClientsListExport(
     'Segmento',
     'Mensalidade',
     'Situação',
-    ...(comMotivo ? ['Motivo cancelamento'] : []),
+    ...(comMotivo ? ['Data cancelamento', 'Motivo cancelamento'] : []),
     'Contatos',
     'Cadastro',
   ];
@@ -52,7 +52,14 @@ export function buildClientsListExport(
     c.segmento_cliente?.nome ?? c.segmento_cliente_codigo ?? '',
     formatBRL(c.valor_mensalidade),
     c.cancelado ? 'Cancelado' : 'Ativo',
-    ...(comMotivo ? [c.ultima_justificativa_cancelamento?.trim() || '—'] : []),
+    ...(comMotivo
+      ? [
+          c.data_cancelamento
+            ? formatBRDate(parseISODate(c.data_cancelamento)) || c.data_cancelamento
+            : '—',
+          c.ultima_justificativa_cancelamento?.trim() || '—',
+        ]
+      : []),
     String(c.contatos_count ?? 0),
     formatDateTimeBRFromISO(c.created_at) || '',
   ]);
@@ -65,13 +72,20 @@ export function buildClientsListExport(
     c.segmento_cliente?.nome ?? c.segmento_cliente_codigo ?? '',
     Number(c.valor_mensalidade) || 0,
     c.cancelado ? 'Cancelado' : 'Ativo',
-    ...(comMotivo ? [c.ultima_justificativa_cancelamento?.trim() || '—'] : []),
+    ...(comMotivo
+      ? [
+          c.data_cancelamento
+            ? formatBRDate(parseISODate(c.data_cancelamento)) || c.data_cancelamento
+            : '—',
+          c.ultima_justificativa_cancelamento?.trim() || '—',
+        ]
+      : []),
     Number(c.contatos_count) || 0,
     formatDateTimeBRFromISO(c.created_at) || '',
   ]);
 
   return {
-    title: 'Clientes',
+    title: opts.situacao === 'cancelados' ? 'Clientes cancelados' : 'Clientes',
     subtitle: [
       `Filtros: busca "${opts.search || '—'}" · situação ${opts.situacao} · ordenação ${opts.sortLabel}`,
       opts.rangeLabel ? opts.rangeLabel : `Todos os filtrados (${items.length})`,
@@ -84,7 +98,11 @@ export function buildClientsListExport(
         { label: 'Ativos', value: String(items.filter((c) => !c.cancelado).length) },
         { label: 'Cancelados', value: String(items.filter((c) => c.cancelado).length) },
       ]),
-      tableSection('Lista de clientes', columns, pdfRows),
+      tableSection(
+        opts.situacao === 'cancelados' ? 'Clientes cancelados' : 'Lista de clientes',
+        columns,
+        pdfRows,
+      ),
     ],
     sheets: [{ name: 'Clientes', columns, rows: excelRows }],
   };

@@ -113,6 +113,9 @@ export function mapDbRowToCliente(row: ClienteDbRow): Cliente {
     uf: row.estado ?? null,
     pdf_path: row.pdf_path ?? null,
     cancelado: isClienteCancelado(row),
+    data_cancelamento: row.data_cancelamento
+      ? String(row.data_cancelamento).slice(0, 10)
+      : null,
     emite_nf: Boolean(row.emite_nf),
     emitente_nf_id: row.emitente_nf_id ?? null,
     tipo_faturamento: normalizeTipoFaturamento(row.tipo_faturamento),
