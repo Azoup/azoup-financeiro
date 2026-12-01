@@ -65,9 +65,9 @@ function formatDataHoraBr(iso) {
   return raw;
 }
 
-function formatEndereco({ logradouro, numero, bairro, cep }) {
+function formatEndereco({ logradouro, numero, complemento, bairro, cep }) {
   const parts = [];
-  const rua = [logradouro, numero]
+  const rua = [logradouro, numero, complemento]
     .map((p) => String(p ?? '').trim())
     .filter(Boolean)
     .join(' ')
@@ -78,6 +78,21 @@ function formatEndereco({ logradouro, numero, bairro, cep }) {
   const cepF = formatCep(cep);
   if (cepF) parts.push(`Cep: ${cepF}`);
   return parts.join(' - ') || '—';
+}
+
+function decodeXml(s) {
+  return String(s ?? '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&')
+    .trim();
+}
+
+function strCampo(v) {
+  return String(v ?? '').trim();
 }
 
 /** Extrai CompNfse / Nfse do retorno SOAP TipLan. */
@@ -93,43 +108,259 @@ function extrairXmlNfse(xmlRaw) {
 }
 
 function tagXml(xml, name) {
-  const m = String(xml ?? '').match(new RegExp(`<${name}[^>]*>\\s*([^<]*)\\s*</${name}>`, 'i'));
-  return m?.[1]?.trim() || '';
+  const re = new RegExp(
+    `<(?:[\\w.-]+:)?${name}\\b[^>]*>\\s*([^<]*?)\\s*</(?:[\\w.-]+:)?${name}>`,
+    'i',
+  );
+  const m = String(xml ?? '').match(re);
+  return m ? decodeXml(m[1]) : '';
+}
+
+function tagXmlUltimo(xml, name) {
+  const re = new RegExp(
+    `<(?:[\\w.-]+:)?${name}\\b[^>]*>\\s*([^<]*?)\\s*</(?:[\\w.-]+:)?${name}>`,
+    'gi',
+  );
+  let found = '';
+  let m;
+  const src = String(xml ?? '');
+  while ((m = re.exec(src))) {
+    const t = decodeXml(m[1]);
+    if (t) found = t;
+  }
+  return found;
+}
+
+function blocoXmlProfundo(xml, name) {
+  const src = String(xml ?? '');
+  const openRe = new RegExp(`<(?:[\\w.-]+:)?${name}\\b[^>]*>`, 'i');
+  const open = openRe.exec(src);
+  if (!open) return '';
+  const tagRe = new RegExp(`<(/?)(?:[\\w.-]+:)?${name}\\b[^>]*>`, 'gi');
+  tagRe.lastIndex = open.index;
+  let depth = 0;
+  let m;
+  while ((m = tagRe.exec(src))) {
+    depth += m[1] === '/' ? -1 : 1;
+    if (depth === 0) return src.slice(open.index + open[0].length, m.index);
+  }
+  return '';
+}
+
+function blocoXml(xml, names) {
+  for (const name of names) {
+    const bloco = blocoXmlProfundo(xml, name);
+    if (bloco) return bloco;
+  }
+  return '';
+}
+
+function numeroXml(raw) {
+  const n = Number(String(raw ?? '').replace(',', '.'));
+  return Number.isFinite(n) ? n : null;
+}
+
+function cidadeExibicao(raw) {
+  const s = strCampo(raw);
+  if (!s) return '';
+  const digits = onlyDigits(s);
+  if (digits.length >= 6 && digits.length <= 7 && digits === s) return '';
+  return s;
+}
+
+function parteDeBloco(bloco) {
+  if (!bloco) return null;
+  const endBloco = blocoXml(bloco, ['Endereco', 'end', 'enderNac']) || '';
+  const log =
+    tagXmlUltimo(endBloco, 'Endereco') ||
+    tagXml(endBloco, 'xLgr') ||
+    tagXml(bloco, 'xLgr') ||
+    tagXml(bloco, 'Logradouro');
+  const nro = tagXml(endBloco, 'Numero') || tagXml(endBloco, 'nro') || tagXml(bloco, 'nro');
+  const comp = tagXml(endBloco, 'Complemento') || tagXml(bloco, 'xCpl');
+  const bairro = tagXml(endBloco, 'Bairro') || tagXml(endBloco, 'xBairro') || tagXml(bloco, 'xBairro');
+  const cep = tagXml(endBloco, 'Cep') || tagXml(endBloco, 'CEP') || tagXml(bloco, 'CEP');
+  const uf = tagXml(endBloco, 'Uf') || tagXml(endBloco, 'UF') || tagXml(bloco, 'UF');
+  const mun = cidadeExibicao(tagXml(endBloco, 'xMun') || tagXml(bloco, 'xMun') || tagXml(endBloco, 'Municipio'));
+  const endereco = formatEndereco({
+    logradouro: log,
+    numero: nro,
+    complemento: comp,
+    bairro,
+    cep,
+  });
+  return {
+    nome: tagXml(bloco, 'RazaoSocial') || tagXml(bloco, 'xNome') || tagXml(bloco, 'NomeFantasia'),
+    fantasia: tagXml(bloco, 'NomeFantasia'),
+    doc: tagXml(bloco, 'Cnpj') || tagXml(bloco, 'CNPJ') || tagXml(bloco, 'Cpf') || tagXml(bloco, 'CPF'),
+    im: tagXml(bloco, 'InscricaoMunicipal') || tagXml(bloco, 'IM'),
+    ie: tagXml(bloco, 'InscricaoEstadual'),
+    tel: tagXml(bloco, 'Telefone') || tagXml(bloco, 'fone') || tagXml(bloco, 'Fone'),
+    email: tagXml(bloco, 'Email'),
+    endereco: endereco === '—' ? '' : endereco,
+    mun,
+    uf,
+  };
+}
+
+function aplicarParte(meta, prefix, parte) {
+  if (!parte) return;
+  const put = (sufixo, val) => {
+    const texto = strCampo(val);
+    if (!texto || texto === '—') return;
+    meta[prefix + sufixo] = texto;
+  };
+  put('Nome', parte.nome);
+  put('Fantasia', parte.fantasia);
+  put('Doc', parte.doc);
+  put('Im', parte.im);
+  put('Ie', parte.ie);
+  put('Tel', parte.tel);
+  put('Email', parte.email);
+  put('Endereco', parte.endereco);
+  if (parte.mun) meta[`${prefix}Municipio`] = parte.mun.toUpperCase();
+  if (parte.uf) meta[`${prefix}Uf`] = parte.uf.toUpperCase();
+}
+
+function normalizarItemLista(raw) {
+  const s = strCampo(raw);
+  if (!s) return '';
+  if (/^\d{2}\.\d{2}$/.test(s)) return s;
+  const d = onlyDigits(s);
+  if (d.length >= 4) {
+    const item = `${d.padStart(6, '0').slice(0, 2)}.${d.padStart(6, '0').slice(2, 4)}`;
+    if (!item.startsWith('00.')) return item;
+  }
+  return s;
+}
+
+/**
+ * Meta da DANFSe a partir do cadastro (emitente, cliente, itens).
+ * O XML autorizado completa o que faltar em enriquecerMetaDoXml.
+ */
+function montarMetaDanfse({ nota, cliente, prestador, config, itens } = {}) {
+  const prest = prestador || {};
+  const cli = cliente || {};
+  const cfg = config || {};
+  const notaRow = nota || {};
+  const nomeFantasia = strCampo(prest.nome_fantasia) || strCampo(prest.nome);
+  const fantasiaOk =
+    nomeFantasia && nomeFantasia.toLowerCase() !== 'emitente' ? nomeFantasia : strCampo(prest.razao_social);
+  const aliq = Number(cfg.aliquota_iss);
+  const valor = Number(notaRow.valor_total);
+  const valorIss =
+    Number.isFinite(aliq) && aliq > 0 && Number.isFinite(valor) ? (valor * aliq) / 100 : null;
+  return {
+    prestadorNome: strCampo(prest.razao_social) || fantasiaOk,
+    prestadorFantasia: fantasiaOk || strCampo(prest.razao_social),
+    prestadorDoc: onlyDigits(prest.documento || prest.cnpj),
+    prestadorIm: onlyDigits(cfg.inscricao_municipal || prest.inscricao_municipal),
+    prestadorIe: strCampo(prest.inscricao_estadual || cfg.inscricao_estadual),
+    prestadorTel: strCampo(prest.telefone_suporte || prest.telefone || prest.celular),
+    prestadorEmail: strCampo(prest.email),
+    prestadorEndereco: formatEndereco(prest),
+    prestadorMunicipio: strCampo(prest.cidade || 'AMERICANA').toUpperCase(),
+    prestadorUf: strCampo(prest.uf || prest.estado || 'SP').toUpperCase(),
+    tomadorNome: strCampo(
+      cli.nome || cli.razao_social || cli.nome_empresa || cli.nome_fantasia || cli.nome_cliente,
+    ),
+    tomadorDoc: onlyDigits(cli.cnpj) || onlyDigits(cli.documento) || onlyDigits(cli.cpf),
+    tomadorIm: strCampo(cli.inscricao_municipal),
+    tomadorIe: strCampo(cli.inscricao_estadual),
+    tomadorTel: strCampo(cli.celular || cli.telefone),
+    tomadorEmail: strCampo(cli.email),
+    tomadorEndereco: formatEndereco(cli),
+    tomadorMunicipio: strCampo(cli.cidade).toUpperCase(),
+    tomadorUf: strCampo(cli.estado || cli.uf).toUpperCase(),
+    numero: onlyDigits(notaRow.protocolo_autorizacao) || strCampo(notaRow.numero),
+    serie: strCampo(notaRow.serie || cfg.serie || '1'),
+    rpsNumero: strCampo(notaRow.numero),
+    rpsSerie: strCampo(notaRow.serie || cfg.serie || '1'),
+    rpsDataEmissao: notaRow.data_emissao,
+    codigoVerificacao: strCampo(notaRow.codigo_verificacao),
+    chaveAcesso: strCampo(notaRow.chave_acesso),
+    discriminacao:
+      strCampo(itens?.[0]?.descricao) || strCampo(cfg.descricao_servico_padrao) || 'Prestação de serviços',
+    valor: notaRow.valor_total,
+    aliquota: Number.isFinite(aliq) && aliq > 0 ? aliq : null,
+    valorIss,
+    baseCalculo: Number.isFinite(valor) ? valor : null,
+    itemLista: normalizarItemLista(cfg.codigo_tributacao_nacional) || '01.07',
+    competencia: strCampo(notaRow.competencia),
+    dataEmissao: notaRow.data_emissao || strCampo(notaRow.data_emissao).slice(0, 10),
+    documentoCobranca: strCampo(notaRow.numero) || onlyDigits(notaRow.protocolo_autorizacao),
+    regimeTributario: Number(cfg.regime_tributario ?? 0) || null,
+    opSimpNac: Number(cfg.op_simp_nac ?? 0) || null,
+  };
 }
 
 /**
  * Enriquece meta com dados do XML autorizado (quando disponíveis).
+ * Preenche prestador, tomador, serviço e tributos — não apaga cadastro com tag vazia.
  */
 function enriquecerMetaDoXml(meta, xmlRaw) {
+  const base = { ...(meta || {}) };
   const xml = String(xmlRaw ?? '');
-  if (!xml) return meta;
-  const numero = tagXml(xml, 'Numero') || meta.numero;
-  // Preferir InfNfse/Numero (primeiro Numero após InfNfse)
-  const nInf = xml.match(/<InfNfse[\s\S]*?<Numero>\s*([^<]+)\s*<\/Numero>/i)?.[1]?.trim();
-  const codVerif = tagXml(xml, 'CodigoVerificacao') || meta.codigoVerificacao;
-  const dataEmissao =
-    tagXml(xml, 'DataEmissao') ||
-    xml.match(/<DataEmissao>\s*([^<]+)\s*<\/DataEmissao>/i)?.[1]?.trim() ||
-    meta.dataEmissao;
-  const discriminacao = tagXml(xml, 'Discriminacao') || meta.discriminacao;
-  const itemLista = tagXml(xml, 'ItemListaServico') || meta.itemLista;
-  const valorServicos =
-    tagXml(xml, 'ValorServicos') ||
-    xml.match(/<ValorServicos>\s*([^<]+)\s*<\/ValorServicos>/i)?.[1]?.trim();
-  const optanteXml =
-    tagXml(xml, 'OptanteSimplesNacional') ||
-    xml.match(/<OptanteSimplesNacional>\s*([^<]+)\s*<\/OptanteSimplesNacional>/i)?.[1]?.trim();
-  return {
-    ...meta,
-    numero: nInf || numero || meta.numero,
-    codigoVerificacao: codVerif,
-    dataEmissao,
-    discriminacao,
-    itemLista,
-    valor: valorServicos ? Number(valorServicos) : meta.valor,
-    // ABRASF: 1 = optante Simples, 2 = não optante
-    optanteSimplesNacional: optanteXml || meta.optanteSimplesNacional,
-  };
+  if (!xml.trim()) return base;
+
+  const nInf = xml.match(
+    /<(?:[\w.-]+:)?InfNfse[\s\S]*?<(?:[\w.-]+:)?Numero>\s*([^<]+)\s*<\/(?:[\w.-]+:)?Numero>/i,
+  )?.[1];
+  const nNac = tagXml(xml, 'nNFSe');
+  // Não usar o primeiro <Numero> do XML: no RPS ele é o número do lote/endereço, não o da NFS-e.
+  const numero = decodeXml(nInf || '') || nNac;
+  if (numero) base.numero = numero;
+
+  const codVerif =
+    tagXml(xml, 'CodigoVerificacao') || tagXml(xml, 'cVerif') || tagXml(xml, 'codigoVerificacao');
+  if (codVerif) base.codigoVerificacao = codVerif;
+
+  const dataEmissao = tagXml(xml, 'DataEmissao') || tagXml(xml, 'dhEmi') || tagXml(xml, 'dhProc');
+  if (dataEmissao) base.dataEmissao = dataEmissao;
+
+  const discriminacao = tagXml(xml, 'Discriminacao') || tagXml(xml, 'xDescServ');
+  if (discriminacao) base.discriminacao = discriminacao;
+
+  const itemLista = normalizarItemLista(
+    tagXml(xml, 'ItemListaServico') || tagXml(xml, 'cTribNac'),
+  );
+  if (itemLista) base.itemLista = itemLista;
+
+  const valorServicos = tagXml(xml, 'ValorServicos') || tagXml(xml, 'vServ') || tagXml(xml, 'vLiq');
+  const valorNum = numeroXml(valorServicos);
+  if (valorNum != null) base.valor = valorNum;
+
+  const baseCalc = numeroXml(tagXml(xml, 'BaseCalculo') || tagXml(xml, 'ValorBaseCalculo'));
+  if (baseCalc != null) base.baseCalculo = baseCalc;
+  else if (valorNum != null) base.baseCalculo = valorNum;
+
+  const aliq = numeroXml(tagXml(xml, 'Aliquota') || tagXml(xml, 'pAliqAplic'));
+  if (aliq != null && aliq > 0) base.aliquota = aliq;
+
+  const vIss = numeroXml(tagXml(xml, 'ValorIss') || tagXml(xml, 'vISSQN') || tagXml(xml, 'vTotTribMun'));
+  if (vIss != null) base.valorIss = vIss;
+
+  const optanteXml = tagXml(xml, 'OptanteSimplesNacional') || tagXml(xml, 'opSimpNac');
+  if (optanteXml) base.optanteSimplesNacional = optanteXml;
+
+  aplicarParte(base, 'prestador', parteDeBloco(blocoXml(xml, ['PrestadorServico', 'emit'])));
+  aplicarParte(base, 'tomador', parteDeBloco(blocoXml(xml, ['TomadorServico', 'Tomador', 'toma'])));
+  return base;
+}
+
+function celulaDinheiro(v) {
+  if (v == null || v === '' || v === '—') return '—';
+  const n = Number(v);
+  if (!Number.isFinite(n)) return '—';
+  return moneyBr(n);
+}
+
+function celulaAliquota(v) {
+  if (v == null || v === '' || v === '—') return '—';
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return '—';
+  const pct = n > 0 && n < 1 ? n * 100 : n;
+  return pct.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
 /** Textos de "Outras informações" conforme regime / OptanteSimplesNacional do XML. */
@@ -456,12 +687,12 @@ function buildDanfseHtml(metaIn) {
       <th class="pad bb tiny">Crédito p/ IPTU (R$)</th>
     </tr>
     <tr>
-      <td class="pad br center">0,00</td>
-      <td class="pad br center">0,00</td>
-      <td class="pad br center">—</td>
-      <td class="pad br center">—</td>
-      <td class="pad br center">—</td>
-      <td class="pad center">0</td>
+      <td class="pad br center">${escapeHtml(celulaDinheiro(m.valorDeducoes ?? 0))}</td>
+      <td class="pad br center">${escapeHtml(celulaDinheiro(m.valorDesconto ?? 0))}</td>
+      <td class="pad br center">${escapeHtml(celulaDinheiro(m.baseCalculo))}</td>
+      <td class="pad br center">${escapeHtml(celulaAliquota(m.aliquota))}</td>
+      <td class="pad br center">${escapeHtml(celulaDinheiro(m.valorIss))}</td>
+      <td class="pad center">${escapeHtml(celulaDinheiro(m.creditoIptu ?? 0))}</td>
     </tr>
   </table>
 
@@ -763,7 +994,14 @@ function buildDanfsePdfBuffer(metaIn) {
     'Valor do ISS (R$)',
     'Crédito p/ IPTU (R$)',
   ];
-  const taxVals = ['0,00', '0,00', '—', '—', '—', '0'];
+  const taxVals = [
+    celulaDinheiro(m.valorDeducoes ?? 0),
+    celulaDinheiro(m.valorDesconto ?? 0),
+    celulaDinheiro(m.baseCalculo),
+    celulaAliquota(m.aliquota),
+    celulaDinheiro(m.valorIss),
+    celulaDinheiro(m.creditoIptu ?? 0),
+  ];
   const tw = w / 6;
   const taxTh = 7;
   const taxTd = 6.5;
@@ -932,6 +1170,7 @@ module.exports = {
   buildDanfseHtml,
   buildDanfsePdfBuffer,
   enriquecerMetaDoXml,
+  montarMetaDanfse,
   formatCpfCnpj,
   formatEndereco,
   salvarArtefatosNfseAbrasf,

@@ -1,18 +1,8 @@
 const { getAdmin, getUserFromBearer } = require('./_lib/supabaseAdmin');
-const { salvarArtefatosNfseAbrasf, formatEndereco } = require('./_lib/nfseDanfseArtifacts');
+const { salvarArtefatosNfseAbrasf, montarMetaDanfse } = require('./_lib/nfseDanfseArtifacts');
 const { itemListaServico } = require('./_lib/nfseAbrasfAmericana');
 const { resolveEmitenteContexto, onlyDigits } = require('./_lib/nfseEmitenteResolve');
 const { reenviarEmailDanfe } = require('./_lib/enviarEmailDanfe');
-
-function joinEndereco(row) {
-  if (!row) return '—';
-  return formatEndereco({
-    logradouro: row.logradouro,
-    numero: row.numero,
-    bairro: row.bairro,
-    cep: row.cep,
-  });
-}
 
 module.exports = async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -55,12 +45,15 @@ module.exports = async function handler(req, res) {
     const { perfil, config, emitente } = emitCtx;
     const prest = emitente || perfil || {};
     const str = (v) => String(v ?? '').trim();
-    const itemLista = itemListaServico(config?.codigo_tributacao_nacional || '010701');
-
-    // Número da NFS-e TipLan (protocolo) tem prioridade sobre o RPS (nota.numero)
-    const numeroNfse =
-      onlyDigits(nota.protocolo_autorizacao) ||
-      String(nota.numero ?? '');
+    const meta = montarMetaDanfse({
+      nota,
+      cliente,
+      prestador: prest,
+      config,
+      itens: itens || [],
+    });
+    meta.itemLista = itemListaServico(config?.codigo_tributacao_nacional || '010701');
+    meta.numero = onlyDigits(nota.protocolo_autorizacao) || String(nota.numero ?? meta.numero);
 
     const artefatos = await salvarArtefatosNfseAbrasf({
       admin,
@@ -71,45 +64,7 @@ module.exports = async function handler(req, res) {
         str(nota.protocolo_autorizacao) ||
         `${nota.serie}-${nota.numero}`,
       xmlRaw: typeof nota.xml_autorizado === 'string' ? nota.xml_autorizado : String(nota.xml_autorizado ?? ''),
-      meta: {
-        prestadorNome: str(prest.razao_social) || 'Prestador',
-        prestadorFantasia: str(prest.nome) || str(prest.razao_social) || '',
-        prestadorDoc: onlyDigits(prest.documento),
-        prestadorIm: onlyDigits(config?.inscricao_municipal || prest.inscricao_municipal),
-        prestadorIe: str(prest.inscricao_estadual || config?.inscricao_estadual),
-        prestadorTel: str(prest.telefone_suporte),
-        prestadorEmail: '',
-        prestadorEndereco: joinEndereco(prest),
-        prestadorMunicipio: str(prest.cidade || 'AMERICANA').toUpperCase(),
-        prestadorUf: str(prest.uf || 'SP').toUpperCase(),
-        tomadorNome: str(cliente?.nome || cliente?.razao_social || cliente?.nome_empresa || cliente?.nome_fantasia || cliente?.nome_cliente) || 'Tomador',
-        tomadorDoc: onlyDigits(cliente?.cnpj) || onlyDigits(cliente?.documento),
-        tomadorIm: '',
-        tomadorIe: str(cliente?.inscricao_estadual),
-        tomadorTel: str(cliente?.celular),
-        tomadorEmail: str(cliente?.email),
-        tomadorEndereco: joinEndereco(cliente),
-        tomadorMunicipio: str(cliente?.cidade).toUpperCase(),
-        tomadorUf: str(cliente?.estado || cliente?.uf).toUpperCase(),
-        numero: numeroNfse,
-        serie: String(nota.serie || '1'),
-        rpsNumero: String(nota.numero ?? ''),
-        rpsSerie: String(nota.serie || '1'),
-        rpsDataEmissao: nota.data_emissao,
-        codigoVerificacao: str(nota.codigo_verificacao),
-        chaveAcesso: str(nota.chave_acesso),
-        discriminacao:
-          str(itens?.[0]?.descricao) ||
-          str(config?.descricao_servico_padrao) ||
-          'Prestação de serviços',
-        valor: nota.valor_total,
-        itemLista,
-        competencia: str(nota.competencia),
-        dataEmissao: nota.data_emissao || String(nota.data_emissao || '').slice(0, 10),
-        documentoCobranca: String(nota.numero ?? numeroNfse),
-        regimeTributario: Number(config?.regime_tributario ?? 0) || null,
-        opSimpNac: Number(config?.op_simp_nac ?? 0) || null,
-      },
+      meta,
     });
 
     await admin

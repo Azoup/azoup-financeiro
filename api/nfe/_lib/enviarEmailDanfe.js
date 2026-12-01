@@ -3,10 +3,12 @@
  * Mesmo remetente do boleto (Resend). Falha de e-mail não desfaz a nota.
  */
 const { enviarEmailResend, fetchEmailsClienteAdmin } = require('../../boleto/_lib/enviarEmailBoleto');
+const { resolveEmitenteContexto } = require('./nfseEmitenteResolve');
 const {
   buildDanfsePdfBuffer,
   enriquecerMetaDoXml,
   extrairXmlNfse,
+  montarMetaDanfse,
 } = require('./nfseDanfseArtifacts');
 
 function safeTrim(v) {
@@ -41,51 +43,76 @@ async function baixarStorageBuffer(admin, bucket, storagePath) {
   return Buffer.from(await data.arrayBuffer());
 }
 
-function metaMinimaDaNota(nota) {
-  return {
-    numero:
-      safeTrim(nota?.protocolo_autorizacao)?.replace(/\D/g, '') ||
-      safeTrim(nota?.numero) ||
-      '—',
-    serie: safeTrim(nota?.serie) || '1',
-    rpsNumero: safeTrim(nota?.numero),
-    rpsSerie: safeTrim(nota?.serie) || '1',
-    codigoVerificacao: safeTrim(nota?.codigo_verificacao),
-    chaveAcesso: safeTrim(nota?.chave_acesso),
-    valor: nota?.valor_total,
-    competencia: safeTrim(nota?.competencia),
-    dataEmissao: nota?.data_emissao || String(nota?.data_emissao || '').slice(0, 10),
-    discriminacao: 'Prestação de serviços',
-    prestadorNome: 'Prestador',
-    tomadorNome: 'Tomador',
-  };
-}
-
 /**
- * Preferência: PDF já no Storage → gera PDF a partir do XML/meta → null.
+ * DANFSe do e-mail sai do cadastro (emitente, cliente, itens) + XML autorizado.
+ * O PDF antigo do Storage era gerado sem prestador/tomador ("Prestador" / "Tomador").
  */
-async function obterPdfDanfeAnexo(admin, { nota, danfeStoragePath, xml }) {
-  const path = safeTrim(danfeStoragePath);
-  if (path) {
-    const buf = await baixarStorageBuffer(admin, 'nota_fiscal_danfe', path);
-    if (buf && isPdfBuffer(buf)) return buf;
-    // Path antigo .html ou conteúdo HTML: regenera PDF
+async function metaCompletaParaEmail(admin, nota, clienteHint, xml) {
+  let cliente = clienteHint || null;
+  let itens = [];
+  let prestador = null;
+  let config = null;
+
+  if (admin && nota?.user_id) {
+    const clienteId = nota.cliente_id || clienteHint?.id;
+    const [cliRes, itemRes, emitCtx] = await Promise.all([
+      clienteId
+        ? admin.from('clientes').select('*').eq('id', clienteId).maybeSingle()
+        : Promise.resolve({ data: null }),
+      nota.id
+        ? admin
+            .from('nota_fiscal_item')
+            .select('descricao, numero_item')
+            .eq('nota_fiscal_id', nota.id)
+            .order('numero_item', { ascending: true })
+        : Promise.resolve({ data: [] }),
+      resolveEmitenteContexto(admin, nota.user_id, nota).catch((e) => {
+        console.warn('[email-danfe] emitente:', e?.message || e);
+        return null;
+      }),
+    ]);
+    cliente = cliRes?.data || clienteHint || null;
+    itens = itemRes?.data || [];
+    if (emitCtx) {
+      prestador = emitCtx.emitente || emitCtx.perfil || null;
+      config = emitCtx.config || null;
+    }
   }
 
   const xmlTexto = safeTrim(xml) || (typeof nota?.xml_autorizado === 'string' ? nota.xml_autorizado : '');
   const xmlLimpo = extrairXmlNfse(xmlTexto) || xmlTexto;
+  return enriquecerMetaDoXml(montarMetaDanfse({ nota, cliente, prestador, config, itens }), xmlLimpo);
+}
+
+async function obterPdfDanfeAnexo(admin, { nota, danfeStoragePath, xml, cliente }) {
   try {
-    const meta = enriquecerMetaDoXml(metaMinimaDaNota(nota), xmlLimpo);
-    return buildDanfsePdfBuffer(meta);
-  } catch (e) {
-    console.warn('[email-danfe] pdf fallback:', e?.message || e);
-    try {
-      return buildDanfsePdfBuffer(metaMinimaDaNota(nota));
-    } catch (e2) {
-      console.warn('[email-danfe] pdf minimo:', e2?.message || e2);
-      return null;
+    const meta = await metaCompletaParaEmail(admin, nota, cliente, xml);
+    const pdf = buildDanfsePdfBuffer(meta);
+    if (pdf && isPdfBuffer(pdf)) {
+      const path = safeTrim(danfeStoragePath);
+      if (path && /\.pdf$/i.test(path)) {
+        try {
+          await admin.storage.from('nota_fiscal_danfe').upload(path, pdf, {
+            contentType: 'application/pdf',
+            upsert: true,
+            cacheControl: '60',
+          });
+        } catch (upErr) {
+          console.warn('[email-danfe] atualizar pdf storage:', upErr?.message || upErr);
+        }
+      }
+      return pdf;
     }
+  } catch (e) {
+    console.warn('[email-danfe] pdf completo:', e?.message || e);
   }
+
+  const path = safeTrim(danfeStoragePath);
+  if (path) {
+    const buf = await baixarStorageBuffer(admin, 'nota_fiscal_danfe', path);
+    if (buf && isPdfBuffer(buf)) return buf;
+  }
+  return null;
 }
 
 /**
@@ -142,7 +169,7 @@ async function tentarEnviarEmailDanfe(admin, { nota, cliente, danfeStoragePath, 
     const numero = safeTrim(nota?.numero) || 's_numero';
 
     const attachments = [];
-    const pdfBuf = await obterPdfDanfeAnexo(admin, { nota, danfeStoragePath, xml });
+    const pdfBuf = await obterPdfDanfeAnexo(admin, { nota, danfeStoragePath, xml, cliente });
     if (pdfBuf && pdfBuf.length) {
       attachments.push({
         filename: `DANFSe_${serie}_${numero}.pdf`,

@@ -7,7 +7,7 @@ const { installMunicipalAxiosRedirect } = require('./municipalAxiosRedirect');
 const { resolveNfseGateway, isOptanteSimplesNacional } = require('./nfseGateways');
 const { emitirNfsePaulistana } = require('./nfsePaulistana');
 const { emitirNfseAbrasfAmericana, itemListaServico } = require('./nfseAbrasfAmericana');
-const { salvarArtefatosNfseAbrasf } = require('./nfseDanfseArtifacts');
+const { salvarArtefatosNfseAbrasf, montarMetaDanfse } = require('./nfseDanfseArtifacts');
 const { prepareServerlessCryptoEnv } = require('./serverlessEnv');
 
 function extrairXml(ret) {
@@ -237,15 +237,11 @@ async function emitirNfseSefaz({ admin, nota, itens, perfil, cliente, config, ce
         result.message = humanizeNfseRejection(result.message, config.codigo_ibge_emitente);
       }
       if (result.success) {
-        const onlyDigits = (s) => String(s ?? '').replace(/\D/g, '');
-        const { formatEndereco } = require('./nfseDanfseArtifacts');
-        const joinEnd = (row) =>
-          formatEndereco({
-            logradouro: row?.logradouro,
-            numero: row?.numero,
-            bairro: row?.bairro,
-            cep: row?.cep,
-          });
+        const meta = montarMetaDanfse({ nota, cliente, prestador: perfil, config, itens });
+        meta.numero = String(result.protocolo_autorizacao || result.numero || nota.numero || meta.numero);
+        meta.codigoVerificacao = result.codigo_verificacao || meta.codigoVerificacao;
+        meta.chaveAcesso = result.chave_acesso || meta.chaveAcesso;
+        meta.itemLista = itemListaServico(config.codigo_tributacao_nacional);
         const artefatos = await salvarArtefatosNfseAbrasf({
           admin,
           userId: nota.user_id,
@@ -255,42 +251,7 @@ async function emitirNfseSefaz({ admin, nota, itens, perfil, cliente, config, ce
             result.protocolo_autorizacao ||
             `${nota.serie}-${nota.numero}`,
           xmlRaw: result.xml_autorizado,
-          meta: {
-            prestadorNome: perfil.razao_social || perfil.nome_fantasia || 'Prestador',
-            prestadorFantasia: perfil.nome_fantasia || perfil.razao_social || '',
-            prestadorDoc: onlyDigits(perfil.documento),
-            prestadorIm: onlyDigits(config.inscricao_municipal),
-            prestadorIe: config.inscricao_estadual || '',
-            prestadorTel: perfil.telefone_suporte || '',
-            prestadorEndereco: joinEnd(perfil),
-            prestadorMunicipio: (perfil.cidade || 'AMERICANA').toUpperCase(),
-            prestadorUf: (perfil.uf || 'SP').toUpperCase(),
-            tomadorNome:
-              cliente.nome || cliente.razao_social || cliente.nome_empresa || cliente.nome_fantasia || cliente.nome_cliente || 'Tomador',
-            tomadorDoc: onlyDigits(cliente.cnpj) || onlyDigits(cliente.documento),
-            tomadorIe: cliente.inscricao_estadual || '',
-            tomadorTel: cliente.celular || '',
-            tomadorEmail: cliente.email || '',
-            tomadorEndereco: joinEnd(cliente),
-            tomadorMunicipio: (cliente.cidade || '').toUpperCase(),
-            tomadorUf: (cliente.estado || cliente.uf || '').toUpperCase(),
-            numero: String(result.protocolo_autorizacao || result.numero || nota.numero),
-            serie: String(nota.serie || config.serie || '1'),
-            rpsNumero: String(nota.numero),
-            rpsSerie: String(nota.serie || config.serie || '1'),
-            rpsDataEmissao: nota.data_emissao,
-            codigoVerificacao: result.codigo_verificacao,
-            chaveAcesso: result.chave_acesso,
-            discriminacao:
-              itens[0]?.descricao || config.descricao_servico_padrao || 'Prestação de serviços',
-            valor: nota.valor_total,
-            itemLista: itemListaServico(config.codigo_tributacao_nacional),
-            competencia: nota.competencia || '',
-            dataEmissao: nota.data_emissao || String(nota.data_emissao || '').slice(0, 10),
-            documentoCobranca: String(nota.numero),
-            regimeTributario: Number(config.regime_tributario ?? 0) || null,
-            opSimpNac: Number(config.op_simp_nac ?? 0) || null,
-          },
+          meta,
         });
         result.xml_autorizado = artefatos.xml_autorizado || result.xml_autorizado;
         result.danfe_url = artefatos.danfe_url;
@@ -452,48 +413,27 @@ async function emitirNfseSefaz({ admin, nota, itens, perfil, cliente, config, ce
 
       const xmlProc = extrairXml(ret);
 
-      // DANFSe é opcional e não pode segurar a autorização até estourar o timeout
-      // da Vercel (nota ficava presa em "processando").
+      // DANFSe local (prestador/tomador preenchidos). Não depende do gerador nacional,
+      // que estourava o tempo e deixava o e-mail com o PDF em branco.
       let danfeUrl = null;
       let danfePath = null;
-      if (xmlProc && chaveFinal) {
-        try {
-          const danfeMod = await import('@nfewizard/danfe');
-          const gerar = danfeMod.NFSE_GerarDanfe ?? danfeMod.default?.NFSE_GerarDanfe;
-          if (typeof gerar === 'function') {
-            const fs = require('fs');
-            const os = require('os');
-            const path = require('path');
-            const tmpPdf = path.join(os.tmpdir(), `danfse-${Date.now()}.pdf`);
-            const gerarComTimeout = Promise.race([
-              gerar({
-                data: ret?.response ?? ret,
-                chave: chaveFinal,
-                outputPath: tmpPdf,
-              }),
-              new Promise((_, reject) =>
-                setTimeout(() => reject(new Error('DANFSe demorou demais; autorização já ok.')), 12000),
-              ),
-            ]);
-            await gerarComTimeout;
-            const pdfBuffer = fs.readFileSync(tmpPdf);
-            danfePath = `${nota.user_id}/${chaveFinal}.pdf`;
-            const { error: upErr } = await admin.storage
-              .from('nota_fiscal_danfe')
-              .upload(danfePath, pdfBuffer, { contentType: 'application/pdf', upsert: true });
-            if (!upErr) {
-              const { data: pub } = admin.storage.from('nota_fiscal_danfe').getPublicUrl(danfePath);
-              danfeUrl = pub.publicUrl;
-            }
-            try {
-              fs.unlinkSync(tmpPdf);
-            } catch {
-              /* ignore */
-            }
-          }
-        } catch (danfeErr) {
-          console.warn('DANFSe PDF:', danfeErr?.message ?? danfeErr);
-        }
+      try {
+        const meta = montarMetaDanfse({ nota, cliente, prestador: perfil, config, itens });
+        meta.numero = String(protocoloFinal || nota.numero || meta.numero);
+        meta.codigoVerificacao = codigoVerificacaoFinal || meta.codigoVerificacao;
+        meta.chaveAcesso = chaveFinal || meta.chaveAcesso;
+        meta.itemLista = itemListaServico(config?.codigo_tributacao_nacional);
+        const artefatos = await salvarArtefatosNfseAbrasf({
+          admin,
+          userId: nota.user_id,
+          chave: chaveFinal || codigoVerificacaoFinal || `${nota.serie}-${nota.numero}`,
+          xmlRaw: xmlProc,
+          meta,
+        });
+        danfeUrl = artefatos.danfe_url;
+        danfePath = artefatos.danfe_storage_path;
+      } catch (danfeErr) {
+        console.warn('DANFSe PDF:', danfeErr?.message ?? danfeErr);
       }
 
       return {
