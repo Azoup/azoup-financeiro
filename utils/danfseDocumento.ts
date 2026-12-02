@@ -170,9 +170,16 @@ function mensagemEmailNota(email: EmitirBoletoEmailResult): {
   text2?: string;
 } {
   if (email.enviado && email.to) {
+    if (email.anexos && email.anexos.xml === false) {
+      return {
+        type: 'info',
+        text1: 'E-mail enviado sem o XML.',
+        text2: `Destinatário: ${email.to}. O XML autorizado não foi encontrado nesta nota.`,
+      };
+    }
     return {
       type: 'success',
-      text1: 'NFS-e enviada por e-mail.',
+      text1: 'NFS-e enviada por e-mail (PDF e XML).',
       text2: `Destinatário: ${email.to}`,
     };
   }

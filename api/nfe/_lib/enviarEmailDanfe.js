@@ -7,6 +7,7 @@ const { resolveEmitenteContexto } = require('./nfseEmitenteResolve');
 const {
   buildDanfsePdfBuffer,
   enriquecerMetaDoXml,
+  extrairXmlDeRetorno,
   extrairXmlNfse,
   montarMetaDanfse,
 } = require('./nfseDanfseArtifacts');
@@ -135,23 +136,24 @@ async function obterPdfDanfeAnexo(admin, { nota, danfeStoragePath, xml, cliente 
 
 function xmlDeTexto(raw) {
   if (raw == null) return '';
+  if (typeof raw === 'object') {
+    const doObj = extrairXmlDeRetorno(raw);
+    if (doObj && /<[A-Za-z_]/.test(doObj)) return doObj;
+  }
   let s = typeof raw === 'string' ? raw : String(raw);
   s = s.replace(/^\uFEFF/, '').trim();
   if (!s || s === '[object Object]') return '';
   if ((s.startsWith('{') || s.startsWith('[')) && s.includes('"')) {
     try {
       const obj = JSON.parse(s);
-      const aninhado =
-        (typeof obj?.xml === 'string' && obj.xml) ||
-        (typeof obj?.xmlNFSe === 'string' && obj.xmlNFSe) ||
-        (typeof obj?.nfseProc === 'string' && obj.nfseProc) ||
-        (typeof obj?.response?.xml === 'string' && obj.response.xml) ||
-        '';
-      if (aninhado) s = aninhado;
+      const doJson = extrairXmlDeRetorno(obj);
+      if (doJson && /<[A-Za-z_]/.test(doJson)) return doJson;
     } catch {
       /* segue com o texto original */
     }
   }
+  const doRetorno = extrairXmlDeRetorno(s);
+  if (doRetorno && /<[A-Za-z_]/.test(doRetorno)) return doRetorno;
   const limpo = extrairXmlNfse(s);
   if (limpo && /<[A-Za-z_]/.test(limpo)) return limpo;
   return '';
@@ -214,7 +216,125 @@ async function obterXmlAnexo(admin, { nota, xml, danfeStoragePath }) {
     }
   }
 
+  const daPasta = await xmlNaPastaStorage(admin, nota);
+  if (daPasta) return daPasta;
+
+  const daConsulta = await consultarXmlNoAdn(admin, nota);
+  if (daConsulta) return daConsulta;
+
   return null;
+}
+
+async function xmlNaPastaStorage(admin, nota) {
+  const uid = safeTrim(nota?.user_id);
+  if (!admin || !uid) return '';
+  const numero = safeTrim(nota?.numero);
+  const chaves = chavesArquivoNota(nota).map((c) => c.toLowerCase());
+  const buckets = ['nfe_xmls', 'nota_fiscal_danfe'];
+
+  for (const bucket of buckets) {
+    let arquivos = [];
+    try {
+      const { data, error } = await admin.storage.from(bucket).list(uid, {
+        limit: 100,
+        sortBy: { column: 'created_at', order: 'desc' },
+      });
+      if (error || !Array.isArray(data)) continue;
+      arquivos = data.filter((item) => item?.name && /\.xml$/i.test(item.name));
+    } catch (e) {
+      console.warn('[email-danfe] listar xml:', bucket, e?.message || e);
+      continue;
+    }
+
+    const porNome = arquivos.filter((item) => {
+      const stem = String(item.name).replace(/\.xml$/i, '').toLowerCase();
+      return chaves.some((c) => c && (stem === c || stem.endsWith(`_${c}`) || stem.endsWith(`-${c}`)));
+    });
+    const fila = porNome.length ? porNome : arquivos.slice(0, 8);
+    for (const item of fila) {
+      try {
+        const buf = await baixarStorageBuffer(admin, bucket, `${uid}/${item.name}`);
+        if (!buf?.length) continue;
+        const limpo = xmlDeTexto(buf.toString('utf8'));
+        if (!limpo) continue;
+        if (porNome.length) return limpo;
+        const bateNumero =
+          numero &&
+          new RegExp(`<(?:Numero|nNFSe)>\\s*0*${numero}\\s*</(?:Numero|nNFSe)>`, 'i').test(limpo);
+        const bateChave = chaves.some((c) => c.length >= 8 && limpo.toLowerCase().includes(c));
+        if (bateNumero || bateChave) return limpo;
+      } catch (e) {
+        console.warn('[email-danfe] xml pasta:', item.name, e?.message || e);
+      }
+    }
+  }
+  return '';
+}
+
+/** Nota nacional antiga: a coluna ficou vazia porque o ADN manda o XML em gzip base64. */
+async function consultarXmlNoAdn(admin, nota) {
+  const chave = safeTrim(nota?.chave_acesso).replace(/\D/g, '');
+  if (!admin || !nota?.user_id || chave.length < 44) return '';
+  try {
+    const ctx = await resolveEmitenteContexto(admin, nota.user_id, nota);
+    const perfil = ctx?.perfil;
+    const cert = ctx?.cert;
+    const config = ctx?.config;
+    if (!perfil?.documento || !cert?.id || !cert?.storage_path) return '';
+
+    const { data: sec } = await admin
+      .from('empresa_certificado_secreto')
+      .select('senha_criptografada')
+      .eq('certificado_id', cert.id)
+      .maybeSingle();
+    if (!sec?.senha_criptografada) return '';
+
+    const { createNfseWizard, cleanupCert } = require('./nfseWizard');
+    const { withHomologTlsRelaxed } = require('./tlsHomolog');
+    let certPath = '';
+    try {
+      const xml = await withHomologTlsRelaxed(async () => {
+        const criado = await createNfseWizard({
+          admin,
+          cert,
+          senhaEnc: sec.senha_criptografada,
+          perfil,
+          ambiente: Number(nota.ambiente) === 2 ? 2 : 1,
+          ibge: config?.codigo_ibge_emitente,
+          gatewayOpts: { config, forceNacional: true, optanteSimples: true },
+        });
+        certPath = criado.certPath;
+        const nfse = await criado.wizard.Consulta({ chaveAcesso: chave });
+        return extrairXmlDeRetorno(nfse) || '';
+      });
+      return xml && /<[A-Za-z_]/.test(xml) ? xml : '';
+    } finally {
+      if (certPath) cleanupCert(certPath);
+    }
+  } catch (e) {
+    console.warn('[email-danfe] consulta ADN xml:', e?.message || e);
+    return '';
+  }
+}
+
+async function gravarXmlNota(admin, nota, xmlTexto) {
+  if (!admin || !nota?.id || !xmlTexto) return;
+  try {
+    await admin.from('nota_fiscal').update({ xml_autorizado: xmlTexto }).eq('id', nota.id);
+  } catch (e) {
+    console.warn('[email-danfe] gravar xml coluna:', e?.message || e);
+  }
+  const uid = safeTrim(nota.user_id);
+  const chave = chavesArquivoNota(nota)[0];
+  if (!uid || !chave) return;
+  try {
+    await admin.storage.from('nfe_xmls').upload(`${uid}/${chave}.xml`, Buffer.from(xmlTexto, 'utf8'), {
+      contentType: 'application/xml',
+      upsert: true,
+    });
+  } catch (e) {
+    console.warn('[email-danfe] gravar xml storage:', e?.message || e);
+  }
 }
 
 async function tentarEnviarEmailDanfe(admin, { nota, cliente, danfeStoragePath, xml, danfeUrl }) {
@@ -238,13 +358,14 @@ async function tentarEnviarEmailDanfe(admin, { nota, cliente, danfeStoragePath, 
 
     const xmlTexto = await obterXmlAnexo(admin, { nota, xml, danfeStoragePath });
     if (xmlTexto) {
+      const jaNaNota = xmlDeTexto(xml) || xmlDeTexto(nota?.xml_autorizado);
+      if (!jaNaNota) await gravarXmlNota(admin, nota, xmlTexto);
       attachments.push({
         filename: `NFSe_${serie}_${numero}.xml`,
         content: Buffer.from(xmlTexto, 'utf8').toString('base64'),
-        content_type: 'application/xml',
       });
     } else {
-      console.warn('[email-danfe] XML ausente na nota', serie, numero, nota?.id);
+      console.warn('[email-danfe] XML ausente na nota', serie, numero, nota?.id, nota?.chave_acesso || '');
     }
 
     if (!attachments.length && !danfeUrl) {

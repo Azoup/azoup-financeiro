@@ -48,6 +48,7 @@ export type EmitirBoletoEmailResult = {
   to?: string;
   error?: string;
   id?: string | null;
+  anexos?: { pdf?: boolean; xml?: boolean };
 };
 
 export type EmitirBoletoSicoobResult = {

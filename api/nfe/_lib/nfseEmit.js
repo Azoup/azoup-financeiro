@@ -7,19 +7,11 @@ const { installMunicipalAxiosRedirect } = require('./municipalAxiosRedirect');
 const { resolveNfseGateway, isOptanteSimplesNacional } = require('./nfseGateways');
 const { emitirNfsePaulistana } = require('./nfsePaulistana');
 const { emitirNfseAbrasfAmericana, itemListaServico } = require('./nfseAbrasfAmericana');
-const { salvarArtefatosNfseAbrasf, montarMetaDanfse } = require('./nfseDanfseArtifacts');
+const { salvarArtefatosNfseAbrasf, montarMetaDanfse, extrairXmlDeRetorno } = require('./nfseDanfseArtifacts');
 const { prepareServerlessCryptoEnv } = require('./serverlessEnv');
 
 function extrairXml(ret) {
-  const xml =
-    ret?.response?.xml ??
-    ret?.response?.xmlNFSe ??
-    ret?.xml ??
-    ret?.response?.nfseProc ??
-    null;
-  if (typeof xml === 'string') return xml;
-  if (xml) return JSON.stringify(xml);
-  return null;
+  return extrairXmlDeRetorno(ret);
 }
 
 function esperar(ms) {
@@ -411,7 +403,7 @@ async function emitirNfseSefaz({ admin, nota, itens, perfil, cliente, config, ce
       const statusFinal = String(ret?.status ?? ret?.response?.status ?? ret?.cStat ?? (status || '100'));
       const messageFinal = extrairMensagemAdn(ret, message || 'Autorizada');
 
-      const xmlProc = extrairXml(ret);
+      let xmlProc = extrairXml(ret);
 
       // DANFSe local (prestador/tomador preenchidos). Não depende do gerador nacional,
       // que estourava o tempo e deixava o e-mail com o PDF em branco.
@@ -432,6 +424,7 @@ async function emitirNfseSefaz({ admin, nota, itens, perfil, cliente, config, ce
         });
         danfeUrl = artefatos.danfe_url;
         danfePath = artefatos.danfe_storage_path;
+        if (artefatos.xml_autorizado) xmlProc = artefatos.xml_autorizado;
       } catch (danfeErr) {
         console.warn('DANFSe PDF:', danfeErr?.message ?? danfeErr);
       }

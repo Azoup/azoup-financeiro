@@ -2,6 +2,7 @@
  * Artefatos pós-autorização ABRASF: XML limpo + DANFSe HTML
  * no layout oficial “Nota da Cidade” — Município de Americana/SP.
  */
+const zlib = require('zlib');
 
 function escapeHtml(s) {
   return String(s ?? '')
@@ -115,6 +116,86 @@ function extrairXmlNfse(xmlRaw) {
   if (inf) return `<?xml version="1.0" encoding="UTF-8"?>\n${inf}`;
   if (/<[A-Za-z_]/.test(fonte) && /InfNfse|CodigoVerificacao|NFSe|CompNfse/i.test(fonte)) return fonte;
   if (/<[A-Za-z_]/.test(raw)) return raw;
+  return null;
+}
+
+/** Base64 gzip do ADN (nfseXmlGZipB64) → XML. Texto que já é XML volta vazio. */
+function gunzipSeXml(raw) {
+  const s = String(raw ?? '').replace(/\s+/g, '');
+  if (s.length < 24 || s.includes('<') || s.includes('&lt;')) return '';
+  if (!/^[A-Za-z0-9+/=]+$/.test(s)) return '';
+  try {
+    const buf = Buffer.from(s, 'base64');
+    if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
+      const xml = zlib.gunzipSync(buf).toString('utf8');
+      if (xml.includes('<')) return xml;
+    }
+    const texto = buf.toString('utf8');
+    if (texto.includes('<') && /NFSe|CompNfse|InfNfse/i.test(texto)) return texto;
+  } catch {
+    /* não era gzip */
+  }
+  return '';
+}
+
+const CAMPOS_GZIP_XML = ['nfseXmlGZipB64', 'NFSeXmlGZipB64', 'xmlGZipB64', 'arquivoXml', 'ArquivoXml'];
+const CAMPOS_TEXTO_XML = ['xml', 'xmlNFSe', 'nfseXml', 'NFSeXml', 'nfseProc'];
+
+function buscarStringProfunda(obj, nomes, depth, vistos) {
+  if (!obj || depth > 8 || typeof obj !== 'object') return '';
+  if (vistos.has(obj)) return '';
+  vistos.add(obj);
+  if (Array.isArray(obj)) {
+    for (const item of obj) {
+      const achou = buscarStringProfunda(item, nomes, depth + 1, vistos);
+      if (achou) return achou;
+    }
+    return '';
+  }
+  for (const nome of nomes) {
+    const valor = obj[nome];
+    if (typeof valor === 'string' && valor.trim()) return valor;
+  }
+  for (const valor of Object.values(obj)) {
+    if (valor && typeof valor === 'object') {
+      const achou = buscarStringProfunda(valor, nomes, depth + 1, vistos);
+      if (achou) return achou;
+    }
+  }
+  return '';
+}
+
+/**
+ * XML da NFS-e a partir do retorno do ADN/TipLan.
+ * O emissor nacional devolve a nota em nfseXmlGZipB64, não em `xml`.
+ */
+function extrairXmlDeRetorno(ret) {
+  if (ret == null) return null;
+  if (typeof ret === 'string') {
+    const texto = ret.replace(/^\uFEFF/, '').trim();
+    if ((texto.startsWith('{') || texto.startsWith('[')) && texto.includes('"')) {
+      try {
+        return extrairXmlDeRetorno(JSON.parse(texto));
+      } catch {
+        /* segue como XML/texto */
+      }
+    }
+    const gz = gunzipSeXml(texto);
+    if (gz) return extrairXmlNfse(gz) || gz;
+    return extrairXmlNfse(texto);
+  }
+  const gzip = buscarStringProfunda(ret, CAMPOS_GZIP_XML, 0, new Set());
+  if (gzip) {
+    const xml = gunzipSeXml(gzip);
+    if (xml) return extrairXmlNfse(xml) || xml;
+  }
+  const cru = buscarStringProfunda(ret, CAMPOS_TEXTO_XML, 0, new Set());
+  if (cru) {
+    const gz = gunzipSeXml(cru);
+    if (gz) return extrairXmlNfse(gz) || gz;
+    const limpo = extrairXmlNfse(cru);
+    if (limpo) return limpo;
+  }
   return null;
 }
 
@@ -1077,7 +1158,7 @@ function buildDanfsePdfBuffer(metaIn) {
  * Mantém HTML só para preview interno (não é o artefato principal).
  */
 async function salvarArtefatosNfseAbrasf({ admin, userId, chave, xmlRaw, meta }) {
-  const xmlLimpo = extrairXmlNfse(xmlRaw);
+  const xmlLimpo = extrairXmlDeRetorno(xmlRaw) || extrairXmlNfse(xmlRaw);
   const fileKey = String(chave || `nfse-${Date.now()}`).replace(/[^\w.-]+/g, '_');
   let danfeUrl = null;
   let danfePath = null;
@@ -1178,6 +1259,8 @@ async function salvarArtefatosNfseAbrasf({ admin, userId, chave, xmlRaw, meta })
 
 module.exports = {
   extrairXmlNfse,
+  extrairXmlDeRetorno,
+  gunzipSeXml,
   buildDanfseHtml,
   buildDanfsePdfBuffer,
   enriquecerMetaDoXml,
