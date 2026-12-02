@@ -95,16 +95,27 @@ function strCampo(v) {
   return String(v ?? '').trim();
 }
 
-/** Extrai CompNfse / Nfse do retorno SOAP TipLan. */
+/** Extrai CompNfse / Nfse do retorno SOAP TipLan (com ou sem prefixo e com tags escapadas). */
 function extrairXmlNfse(xmlRaw) {
-  const raw = String(xmlRaw ?? '');
-  if (!raw.trim()) return null;
-  const comp = raw.match(/<CompNfse[\s\S]*?<\/CompNfse>/i);
-  if (comp) return `<?xml version="1.0" encoding="UTF-8"?>\n${comp[0]}`;
-  const nfse = raw.match(/<Nfse[\s\S]*?<\/Nfse>/i);
-  if (nfse) return `<?xml version="1.0" encoding="UTF-8"?>\n${nfse[0]}`;
-  if (/InfNfse|CodigoVerificacao/i.test(raw)) return raw;
-  return raw;
+  let raw = String(xmlRaw ?? '').replace(/^\uFEFF/, '').trim();
+  if (!raw) return null;
+  if (!raw.includes('<') && raw.includes('&lt;')) raw = decodeXml(raw);
+  const fonte = raw.includes('&lt;CompNfse') || raw.includes('&lt;Nfse') ? decodeXml(raw) : raw;
+
+  const bloco = (name) =>
+    fonte.match(
+      new RegExp(`<(?:[\\w.-]+:)?${name}\\b[\\s\\S]*?</(?:[\\w.-]+:)?${name}>`, 'i'),
+    )?.[0];
+
+  const comp = bloco('CompNfse');
+  if (comp) return `<?xml version="1.0" encoding="UTF-8"?>\n${comp}`;
+  const nfse = bloco('Nfse') || bloco('NFSe');
+  if (nfse) return `<?xml version="1.0" encoding="UTF-8"?>\n${nfse}`;
+  const inf = bloco('InfNfse') || bloco('infNFSe');
+  if (inf) return `<?xml version="1.0" encoding="UTF-8"?>\n${inf}`;
+  if (/<[A-Za-z_]/.test(fonte) && /InfNfse|CodigoVerificacao|NFSe|CompNfse/i.test(fonte)) return fonte;
+  if (/<[A-Za-z_]/.test(raw)) return raw;
+  return null;
 }
 
 function tagXml(xml, name) {

@@ -26,13 +26,31 @@ function isPdfBuffer(buf) {
   return buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46; // %PDF
 }
 
-function fileKeyFromNota(nota) {
-  const chave =
-    safeTrim(nota?.chave_acesso) ||
-    safeTrim(nota?.codigo_verificacao) ||
-    safeTrim(nota?.protocolo_autorizacao) ||
-    `${safeTrim(nota?.serie) || '1'}-${safeTrim(nota?.numero) || '0'}`;
-  return String(chave).replace(/[^\w.-]+/g, '_');
+function chaveArquivo(valor) {
+  const s = safeTrim(valor).replace(/[^\w.-]+/g, '_');
+  return s;
+}
+
+/** Mesmas chaves usadas ao gravar o XML em nfe_xmls (código, chave, protocolo, série-número). */
+function chavesArquivoNota(nota) {
+  const serie = safeTrim(nota?.serie) || '1';
+  const numero = safeTrim(nota?.numero) || '0';
+  const brutos = [
+    nota?.codigo_verificacao,
+    nota?.chave_acesso,
+    nota?.protocolo_autorizacao,
+    `${serie}-${numero}`,
+    numero,
+  ];
+  const vistos = new Set();
+  const chaves = [];
+  for (const bruto of brutos) {
+    const chave = chaveArquivo(bruto);
+    if (!chave || vistos.has(chave)) continue;
+    vistos.add(chave);
+    chaves.push(chave);
+  }
+  return chaves;
 }
 
 async function baixarStorageBuffer(admin, bucket, storagePath) {
@@ -115,8 +133,33 @@ async function obterPdfDanfeAnexo(admin, { nota, danfeStoragePath, xml, cliente 
   return null;
 }
 
+function xmlDeTexto(raw) {
+  if (raw == null) return '';
+  let s = typeof raw === 'string' ? raw : String(raw);
+  s = s.replace(/^\uFEFF/, '').trim();
+  if (!s || s === '[object Object]') return '';
+  if ((s.startsWith('{') || s.startsWith('[')) && s.includes('"')) {
+    try {
+      const obj = JSON.parse(s);
+      const aninhado =
+        (typeof obj?.xml === 'string' && obj.xml) ||
+        (typeof obj?.xmlNFSe === 'string' && obj.xmlNFSe) ||
+        (typeof obj?.nfseProc === 'string' && obj.nfseProc) ||
+        (typeof obj?.response?.xml === 'string' && obj.response.xml) ||
+        '';
+      if (aninhado) s = aninhado;
+    } catch {
+      /* segue com o texto original */
+    }
+  }
+  const limpo = extrairXmlNfse(s);
+  if (limpo && /<[A-Za-z_]/.test(limpo)) return limpo;
+  return '';
+}
+
 /**
  * Resolve o XML autorizado para anexo: parâmetro → coluna → Storage nfe_xmls.
+ * O arquivo no storage usa a mesma chave da DANFE (código, chave de acesso ou protocolo).
  */
 async function obterXmlAnexo(admin, { nota, xml, danfeStoragePath }) {
   const candidatos = [];
@@ -128,28 +171,44 @@ async function obterXmlAnexo(admin, { nota, xml, danfeStoragePath }) {
   pushCand(xml);
   pushCand(nota?.xml_autorizado);
 
+  if (admin && nota?.id && !candidatos.some((c) => xmlDeTexto(c))) {
+    try {
+      const { data } = await admin
+        .from('nota_fiscal')
+        .select('xml_autorizado')
+        .eq('id', nota.id)
+        .maybeSingle();
+      pushCand(data?.xml_autorizado);
+    } catch (e) {
+      console.warn('[email-danfe] xml coluna:', e?.message || e);
+    }
+  }
+
   for (const raw of candidatos) {
-    const limpo = extrairXmlNfse(raw) || safeTrim(raw);
-    if (limpo && /<\w+[\s>]/.test(limpo)) return limpo;
+    const limpo = xmlDeTexto(raw);
+    if (limpo) return limpo;
   }
 
   const uid = safeTrim(nota?.user_id);
-  const key = fileKeyFromNota(nota);
   const paths = [];
-  if (uid && key) paths.push(`${uid}/${key}.xml`);
+  if (uid) {
+    for (const chave of chavesArquivoNota(nota)) paths.push(`${uid}/${chave}.xml`);
+  }
   const danfePath = safeTrim(danfeStoragePath);
   if (danfePath) {
     const base = danfePath.replace(/\.(pdf|html)$/i, '');
     if (base) paths.push(`${base}.xml`);
   }
 
+  const vistos = new Set();
   for (const path of paths) {
+    if (!path || vistos.has(path)) continue;
+    vistos.add(path);
     try {
       const buf = await baixarStorageBuffer(admin, 'nfe_xmls', path);
       if (!buf?.length) continue;
-      const text = buf.toString('utf8');
-      const limpo = extrairXmlNfse(text) || safeTrim(text);
-      if (limpo && /<\w+[\s>]/.test(limpo)) return limpo;
+      const limpo = xmlDeTexto(buf.toString('utf8'));
+      if (limpo) return limpo;
     } catch (e) {
       console.warn('[email-danfe] xml storage:', path, e?.message || e);
     }
@@ -182,6 +241,7 @@ async function tentarEnviarEmailDanfe(admin, { nota, cliente, danfeStoragePath, 
       attachments.push({
         filename: `NFSe_${serie}_${numero}.xml`,
         content: Buffer.from(xmlTexto, 'utf8').toString('base64'),
+        content_type: 'application/xml',
       });
     } else {
       console.warn('[email-danfe] XML ausente na nota', serie, numero, nota?.id);
