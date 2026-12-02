@@ -237,6 +237,7 @@ async function emitirNfseSefaz({ admin, nota, itens, perfil, cliente, config, ce
         const artefatos = await salvarArtefatosNfseAbrasf({
           admin,
           userId: nota.user_id,
+          notaId: nota.id,
           chave:
             result.codigo_verificacao ||
             result.chave_acesso ||
@@ -418,6 +419,7 @@ async function emitirNfseSefaz({ admin, nota, itens, perfil, cliente, config, ce
         const artefatos = await salvarArtefatosNfseAbrasf({
           admin,
           userId: nota.user_id,
+          notaId: nota.id,
           chave: chaveFinal || codigoVerificacaoFinal || `${nota.serie}-${nota.numero}`,
           xmlRaw: xmlProc,
           meta,

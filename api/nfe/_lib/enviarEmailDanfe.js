@@ -10,6 +10,7 @@ const {
   extrairXmlDeRetorno,
   extrairXmlNfse,
   montarMetaDanfse,
+  persistirXmlNfse,
 } = require('./nfseDanfseArtifacts');
 
 function safeTrim(v) {
@@ -193,6 +194,7 @@ async function obterXmlAnexo(admin, { nota, xml, danfeStoragePath }) {
 
   const uid = safeTrim(nota?.user_id);
   const paths = [];
+  if (uid && nota?.id) paths.push(`${uid}/${nota.id}.xml`);
   if (uid) {
     for (const chave of chavesArquivoNota(nota)) paths.push(`${uid}/${chave}.xml`);
   }
@@ -318,22 +320,16 @@ async function consultarXmlNoAdn(admin, nota) {
 }
 
 async function gravarXmlNota(admin, nota, xmlTexto) {
-  if (!admin || !nota?.id || !xmlTexto) return;
+  if (!admin || !xmlTexto) return;
   try {
-    await admin.from('nota_fiscal').update({ xml_autorizado: xmlTexto }).eq('id', nota.id);
-  } catch (e) {
-    console.warn('[email-danfe] gravar xml coluna:', e?.message || e);
-  }
-  const uid = safeTrim(nota.user_id);
-  const chave = chavesArquivoNota(nota)[0];
-  if (!uid || !chave) return;
-  try {
-    await admin.storage.from('nfe_xmls').upload(`${uid}/${chave}.xml`, Buffer.from(xmlTexto, 'utf8'), {
-      contentType: 'application/xml',
-      upsert: true,
+    await persistirXmlNfse(admin, {
+      userId: nota?.user_id,
+      notaId: nota?.id,
+      chave: chavesArquivoNota(nota)[0],
+      xmlRaw: xmlTexto,
     });
   } catch (e) {
-    console.warn('[email-danfe] gravar xml storage:', e?.message || e);
+    console.warn('[email-danfe] gravar xml:', e?.message || e);
   }
 }
 
@@ -358,8 +354,7 @@ async function tentarEnviarEmailDanfe(admin, { nota, cliente, danfeStoragePath, 
 
     const xmlTexto = await obterXmlAnexo(admin, { nota, xml, danfeStoragePath });
     if (xmlTexto) {
-      const jaNaNota = xmlDeTexto(xml) || xmlDeTexto(nota?.xml_autorizado);
-      if (!jaNaNota) await gravarXmlNota(admin, nota, xmlTexto);
+      await gravarXmlNota(admin, nota, xmlTexto);
       attachments.push({
         filename: `NFSe_${serie}_${numero}.xml`,
         content: Buffer.from(xmlTexto, 'utf8').toString('base64'),
@@ -445,4 +440,16 @@ async function reenviarEmailDanfe(admin, userId, notaFiscalId) {
   });
 }
 
-module.exports = { tentarEnviarEmailDanfe, reenviarEmailDanfe };
+/** Garante coluna + arquivo privado. Se a nota antiga não tem XML, consulta o ADN pela chave. */
+async function arquivarXmlNota(admin, nota) {
+  const xmlTexto = await obterXmlAnexo(admin, {
+    nota,
+    xml: nota?.xml_autorizado,
+    danfeStoragePath: nota?.danfe_storage_path,
+  });
+  if (!xmlTexto) return '';
+  await gravarXmlNota(admin, nota, xmlTexto);
+  return xmlTexto;
+}
+
+module.exports = { tentarEnviarEmailDanfe, reenviarEmailDanfe, arquivarXmlNota };

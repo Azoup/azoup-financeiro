@@ -4,6 +4,7 @@ const { isRpsChaveDuplicadaAdn, humanizeNfseRejection } = require('./_lib/nfseEr
 const { prepareServerlessCryptoEnv } = require('./_lib/serverlessEnv');
 const { resolveEmitenteContexto } = require('./_lib/nfseEmitenteResolve');
 const { tentarEnviarEmailDanfe } = require('./_lib/enviarEmailDanfe');
+const { persistirXmlNfse } = require('./_lib/nfseDanfseArtifacts');
 
 /**
  * Próximo RPS livre deste CNPJ (não olha a sequência do outro emitente).
@@ -164,6 +165,21 @@ module.exports = async function handler(req, res) {
           emitente_id: nota.emitente_id || emitCtx.emitente?.id || null,
         })
         .eq('id', notaFiscalId);
+      try {
+        const guardado = await persistirXmlNfse(admin, {
+          userId: nota.user_id,
+          notaId: notaFiscalId,
+          chave:
+            recuperada.codigo_verificacao ||
+            recuperada.chave_acesso ||
+            recuperada.protocolo_autorizacao ||
+            `${nota.serie}-${nota.numero}`,
+          xmlRaw: recuperada.xml_autorizado,
+        });
+        if (guardado.xml_autorizado) recuperada.xml_autorizado = guardado.xml_autorizado;
+      } catch (xmlErr) {
+        console.warn('[nfse] persistir xml recuperação:', xmlErr?.message ?? xmlErr);
+      }
       try {
         recuperada.email = await tentarEnviarEmailDanfe(admin, {
           nota: {
@@ -345,6 +361,22 @@ module.exports = async function handler(req, res) {
         emitente_id: nota.emitente_id || emitCtx.emitente?.id || null,
       })
       .eq('id', notaFiscalId);
+
+    try {
+      const guardado = await persistirXmlNfse(admin, {
+        userId: nota.user_id,
+        notaId: notaFiscalId,
+        chave:
+          result.codigo_verificacao ||
+          result.chave_acesso ||
+          result.protocolo_autorizacao ||
+          `${nota.serie}-${nota.numero}`,
+        xmlRaw: result.xml_autorizado,
+      });
+      if (guardado.xml_autorizado) result.xml_autorizado = guardado.xml_autorizado;
+    } catch (xmlErr) {
+      console.warn('[nfse] persistir xml:', xmlErr?.message ?? xmlErr);
+    }
 
     try {
       result.email = await tentarEnviarEmailDanfe(admin, {

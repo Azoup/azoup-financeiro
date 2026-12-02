@@ -2,7 +2,7 @@ const { getAdmin, getUserFromBearer } = require('./_lib/supabaseAdmin');
 const { salvarArtefatosNfseAbrasf, montarMetaDanfse } = require('./_lib/nfseDanfseArtifacts');
 const { itemListaServico } = require('./_lib/nfseAbrasfAmericana');
 const { resolveEmitenteContexto, onlyDigits } = require('./_lib/nfseEmitenteResolve');
-const { reenviarEmailDanfe } = require('./_lib/enviarEmailDanfe');
+const { reenviarEmailDanfe, arquivarXmlNota } = require('./_lib/enviarEmailDanfe');
 
 module.exports = async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -55,15 +55,26 @@ module.exports = async function handler(req, res) {
     meta.itemLista = itemListaServico(config?.codigo_tributacao_nacional || '010701');
     meta.numero = onlyDigits(nota.protocolo_autorizacao) || String(nota.numero ?? meta.numero);
 
+    let xmlRaw = typeof nota.xml_autorizado === 'string' ? nota.xml_autorizado : String(nota.xml_autorizado ?? '');
+    if (!xmlRaw.includes('<') && !xmlRaw.includes('&lt;')) {
+      try {
+        const arquivado = await arquivarXmlNota(admin, nota);
+        if (arquivado) xmlRaw = arquivado;
+      } catch (e) {
+        console.warn('[nfse] arquivar xml:', e?.message || e);
+      }
+    }
+
     const artefatos = await salvarArtefatosNfseAbrasf({
       admin,
       userId: nota.user_id,
+      notaId: nota.id,
       chave:
         str(nota.codigo_verificacao) ||
         str(nota.chave_acesso) ||
         str(nota.protocolo_autorizacao) ||
         `${nota.serie}-${nota.numero}`,
-      xmlRaw: typeof nota.xml_autorizado === 'string' ? nota.xml_autorizado : String(nota.xml_autorizado ?? ''),
+      xmlRaw,
       meta,
     });
 

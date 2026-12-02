@@ -1153,29 +1153,83 @@ function buildDanfsePdfBuffer(metaIn) {
   return Buffer.from(pdf.output('arraybuffer'));
 }
 
+function xmlParaGuardar(xmlRaw) {
+  const limpo = extrairXmlDeRetorno(xmlRaw) || (typeof xmlRaw === 'string' ? extrairXmlNfse(xmlRaw) : null);
+  if (limpo && /<[A-Za-z_]/.test(limpo)) return limpo;
+  return '';
+}
+
+/** O upload do Storage devolve { error } e não lança. Sem essa checagem o arquivo “some”. */
+async function enviarXmlBucket(admin, path, body) {
+  const opts = { contentType: 'application/xml', upsert: true };
+  try {
+    const res = await admin.storage.from('nfe_xmls').upload(path, body, opts);
+    if (!res?.error) return true;
+    console.warn('[nfse] upload xml', path, res.error.message);
+  } catch (e) {
+    console.warn('[nfse] upload xml', path, e?.message || e);
+  }
+  try {
+    await admin.storage.from('nfe_xmls').remove([path]);
+  } catch {
+    /* tenta de novo em seguida */
+  }
+  try {
+    const res = await admin.storage.from('nfe_xmls').upload(path, body, opts);
+    if (!res?.error) return true;
+    console.warn('[nfse] upload xml retry', path, res.error.message);
+  } catch (e) {
+    console.warn('[nfse] upload xml retry', path, e?.message || e);
+  }
+  return false;
+}
+
+/**
+ * Cópia de segurança do XML autorizado: coluna da nota + arquivo privado em nfe_xmls.
+ * O caminho estável é {userId}/{notaId}.xml; a chave fiscal fica como segundo arquivo.
+ */
+async function persistirXmlNfse(admin, { userId, notaId, chave, xmlRaw }) {
+  const xml = xmlParaGuardar(xmlRaw);
+  if (!xml || !admin) return { xml_autorizado: xml || null, xml_storage_path: null };
+
+  const uid = String(userId || '').trim();
+  const paths = [];
+  if (uid && notaId) paths.push(`${uid}/${notaId}.xml`);
+  const fileKey = String(chave || '').replace(/[^\w.-]+/g, '_');
+  if (uid && fileKey) {
+    const porChave = `${uid}/${fileKey}.xml`;
+    if (!paths.includes(porChave)) paths.push(porChave);
+  }
+
+  const body = Buffer.from(xml, 'utf8');
+  let xmlPath = null;
+  for (const path of paths) {
+    const ok = await enviarXmlBucket(admin, path, body);
+    if (ok && !xmlPath) xmlPath = path;
+  }
+  if (!xmlPath && paths.length) {
+    console.warn('[nfse] XML não entrou no storage', notaId || fileKey);
+  }
+
+  if (notaId) {
+    const { error } = await admin.from('nota_fiscal').update({ xml_autorizado: xml }).eq('id', notaId);
+    if (error) console.warn('[nfse] gravar xml_autorizado:', error.message);
+  }
+
+  return { xml_autorizado: xml, xml_storage_path: xmlPath };
+}
+
 /**
  * Grava XML + DANFSe PDF no Storage e devolve URLs/paths.
  * Mantém HTML só para preview interno (não é o artefato principal).
  */
-async function salvarArtefatosNfseAbrasf({ admin, userId, chave, xmlRaw, meta }) {
-  const xmlLimpo = extrairXmlDeRetorno(xmlRaw) || extrairXmlNfse(xmlRaw);
+async function salvarArtefatosNfseAbrasf({ admin, userId, notaId, chave, xmlRaw, meta }) {
+  const guardado = await persistirXmlNfse(admin, { userId, notaId, chave, xmlRaw });
+  const xmlLimpo = guardado.xml_autorizado;
   const fileKey = String(chave || `nfse-${Date.now()}`).replace(/[^\w.-]+/g, '_');
   let danfeUrl = null;
   let danfePath = null;
-  let xmlPath = null;
-
-  if (xmlLimpo) {
-    xmlPath = `${userId}/${fileKey}.xml`;
-    try {
-      await admin.storage.from('nfe_xmls').upload(xmlPath, Buffer.from(xmlLimpo, 'utf8'), {
-        contentType: 'application/xml',
-        upsert: true,
-      });
-    } catch (e) {
-      console.warn('[nfse] upload xml:', e?.message || e);
-      xmlPath = null;
-    }
-  }
+  const xmlPath = guardado.xml_storage_path;
 
   const metaFull = enriquecerMetaDoXml(meta, xmlLimpo || xmlRaw);
   const html = buildDanfseHtml(metaFull);
@@ -1268,4 +1322,5 @@ module.exports = {
   formatCpfCnpj,
   formatEndereco,
   salvarArtefatosNfseAbrasf,
+  persistirXmlNfse,
 };
