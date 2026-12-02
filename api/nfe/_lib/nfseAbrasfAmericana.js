@@ -8,7 +8,7 @@ const fs = require('fs');
 const https = require('https');
 const forge = require('node-forge');
 const { SignedXml } = require('xml-crypto');
-const { resolveIbgeMunicipioPorCep } = require('./buildNFSeFromDb');
+const { alinharEnderecoTomador } = require('./buildNFSeFromDb');
 
 const NS_ABRASF = 'http://www.abrasf.org.br/nfse.xsd';
 const NS_SOAP_OP = 'http://nfse.abrasf.org.br/';
@@ -283,13 +283,20 @@ async function buildEnviarLoteRpsSincronoXml({
   if (endCep.length !== 8) {
     throw new Error('Cliente sem CEP válido. Preencha o CEP no cadastro antes de emitir NFS-e.');
   }
-  const viaCep = await resolveIbgeMunicipioPorCep(endCep);
+  const viaCep = await alinharEnderecoTomador({ ...cliente, cep: endCep });
   const ibgeTomador = viaCep?.ibge || '';
   if (ibgeTomador.length !== 7) {
     throw new Error(
       `CEP ${endCep.slice(0, 5)}-${endCep.slice(5)} não retornou município (IBGE). Confira o CEP do cliente.`,
     );
   }
+  if (viaCep.cepGenerico && !viaCep.cepAjustado) {
+    const cidade = viaCep.localidade ? ` (${viaCep.localidade}/${viaCep.uf || 'UF'})` : '';
+    throw new Error(
+      `CEP ${endCep.slice(0, 5)}-${endCep.slice(5)} é o CEP geral do município${cidade} e a NFS-e não aceita esse CEP. Informe logradouro e número do cliente para usar o CEP da rua.`,
+    );
+  }
+  const cepXml = viaCep.cep;
   const endUf = escapeXml(
     String(viaCep.uf || cliente.estado || cliente.uf || perfil.uf || 'SP').slice(0, 2),
   );
@@ -351,7 +358,7 @@ async function buildEnviarLoteRpsSincronoXml({
     `<Bairro>${endBai}</Bairro>` +
     `<CodigoMunicipio>${ibgeTomador}</CodigoMunicipio>` +
     `<Uf>${endUf}</Uf>` +
-    `<Cep>${endCep}</Cep>` +
+    `<Cep>${cepXml}</Cep>` +
     `</Endereco>` +
     (email ? `<Contato><Email>${escapeXml(email)}</Email></Contato>` : '') +
     `</Tomador>` +

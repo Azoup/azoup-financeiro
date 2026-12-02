@@ -8,6 +8,7 @@ const { resolveNfseGateway, isOptanteSimplesNacional } = require('./nfseGateways
 const { emitirNfsePaulistana } = require('./nfsePaulistana');
 const { emitirNfseAbrasfAmericana, itemListaServico } = require('./nfseAbrasfAmericana');
 const { salvarArtefatosNfseAbrasf, montarMetaDanfse, extrairXmlDeRetorno } = require('./nfseDanfseArtifacts');
+const { persistirCepTomadorSeAjustado } = require('./buildNFSeFromDb');
 const { prepareServerlessCryptoEnv } = require('./serverlessEnv');
 
 function extrairXml(ret) {
@@ -164,6 +165,11 @@ function extrairMensagemAdn(ret, fallback) {
 }
 
 async function emitirNfseSefaz({ admin, nota, itens, perfil, cliente, config, cert, senhaEnc }) {
+  try {
+    await persistirCepTomadorSeAjustado(admin, cliente);
+  } catch (e) {
+    console.warn('[nfse] cep tomador:', e?.message || e);
+  }
   const ambiente = 1; // produção
   const optanteSimples = isOptanteSimplesNacional(config);
   const gateway = resolveNfseGateway(config.codigo_ibge_emitente, ambiente, {

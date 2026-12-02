@@ -204,8 +204,8 @@ function humanizeNfseRejection(message, ibge) {
   if (/E0240|CEP informado.*não existe|CEP informado.*nao existe|não pertence ao município|nao pertence ao municipio/i.test(raw)) {
     return [
       'E0240 — O CEP do tomador não confere com o município (IBGE) enviado na DPS.',
-      'No cadastro do cliente, confira CEP e cidade. A emissão consulta o ViaCEP para alinhar o IBGE ao CEP.',
-      'Corrija o endereço do cliente e reemitir.',
+      'CEP geral do município (terminado em 000) não é aceito: informe logradouro e número para a emissão usar o CEP da rua.',
+      'Confira também cidade e CEP no cadastro do cliente e reemitir.',
     ].join(' ');
   }
 

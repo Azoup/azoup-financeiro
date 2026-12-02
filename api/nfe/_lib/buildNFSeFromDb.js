@@ -168,6 +168,146 @@ async function resolveIbgeMunicipioPorCep(cep) {
   return null;
 }
 
+function semAcento(s) {
+  return String(s ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+function nomeLogradouroBusca(logradouro) {
+  const s = semAcento(logradouro)
+    .replace(/^(rua|r|avenida|av|alameda|al|travessa|trav|praca|rodovia|rod|estrada|est|via)\.?\s+/, '')
+    .replace(/\b\d+\b/g, ' ')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return s.length >= 3 ? s : '';
+}
+
+function numeroCasa(raw) {
+  const n = Number(String(raw ?? '').replace(/\D/g, ''));
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/** ViaCEP: "de 51 ao fim - lado ímpar", "de 52 a 718 - lado par", "até 49/50". */
+function faixaCombina(complemento, numero) {
+  if (!numero) return false;
+  const c = semAcento(complemento);
+  const lado = numero % 2 === 0 ? 'par' : 'impar';
+  const mLado = c.match(/lado\s*(par|impar)/);
+  if (mLado && mLado[1] !== lado) return false;
+  let min = null;
+  let max = null;
+  const deA = c.match(/de\s*(\d+)\s*(?:a|ao)\s*(\d+|fim)/);
+  const ate = c.match(/\bate\s*(\d+)(?:\s*\/\s*(\d+))?/);
+  if (deA) {
+    min = Number(deA[1]);
+    max = deA[2] === 'fim' ? Infinity : Number(deA[2]);
+  } else if (ate) {
+    min = 1;
+    const a = Number(ate[1]);
+    const b = ate[2] ? Number(ate[2]) : a;
+    max = Math.max(a, b);
+  }
+  if (min != null && numero < min) return false;
+  if (max != null && numero > max) return false;
+  return min != null || max != null || Boolean(mLado);
+}
+
+function bairroCombina(a, b) {
+  const x = semAcento(a);
+  const y = semAcento(b);
+  if (!x || !y) return false;
+  return x === y || x.includes(y) || y.includes(x);
+}
+
+/**
+ * CEP terminado em 000 sem logradouro é o CEP geral do município.
+ * O ADN rejeita esse par (E0240). O CEP da rua, no mesmo IBGE, é aceito.
+ */
+async function cepDaRuaNoMunicipio(base, cliente) {
+  const cidade = base?.localidade;
+  const uf = base?.uf;
+  const busca = nomeLogradouroBusca(cliente?.logradouro);
+  if (!cidade || !uf || !busca) return null;
+  let lista = null;
+  try {
+    lista = await fetchJsonCep(
+      `https://viacep.com.br/ws/${encodeURIComponent(uf)}/${encodeURIComponent(cidade)}/${encodeURIComponent(busca)}/json/`,
+    );
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(lista) || !lista.length) return null;
+  const numero = numeroCasa(cliente?.numero);
+  const naFaixa = lista.filter((item) => item?.cep && faixaCombina(item.complemento, numero));
+  const pool = naFaixa.length ? naFaixa : [];
+  if (!pool.length) return null;
+  const noBairro = pool.filter((item) => bairroCombina(item.bairro, cliente?.bairro));
+  const escolhido = (noBairro.length ? noBairro : pool)[0];
+  const cep = onlyDigits(escolhido.cep).slice(0, 8);
+  const ibge = onlyDigits(escolhido.ibge).slice(0, 7) || base.ibge;
+  if (cep.length !== 8 || ibge.length !== 7) return null;
+  return {
+    cep,
+    ibge,
+    logradouro: String(escolhido.logradouro ?? '').trim(),
+    bairro: String(escolhido.bairro ?? '').trim(),
+    localidade: String(escolhido.localidade ?? cidade).trim(),
+    uf: String(escolhido.uf ?? uf).trim().toUpperCase().slice(0, 2),
+  };
+}
+
+async function alinharEnderecoTomador(cliente) {
+  const digits = onlyDigits(cliente?.cep).padStart(8, '0').slice(0, 8);
+  if (digits.length !== 8) return null;
+  const base = await resolveIbgeMunicipioPorCep(digits);
+  if (!base?.ibge) return null;
+  const generico = digits.endsWith('000') && !String(base.logradouro ?? '').trim();
+  if (!generico) {
+    return { ...base, cep: digits, cepGenerico: false, cepAjustado: false };
+  }
+  const rua = await cepDaRuaNoMunicipio(base, cliente);
+  if (!rua) {
+    return { ...base, cep: digits, cepGenerico: true, cepAjustado: false };
+  }
+  console.info(
+    '[nfse] CEP geral',
+    digits,
+    '→ CEP do logradouro',
+    rua.cep,
+    rua.localidade,
+    rua.ibge,
+  );
+  return { ...rua, cepGenerico: true, cepAjustado: true };
+}
+
+function formatCepDigitos(cep) {
+  const d = onlyDigits(cep).padStart(8, '0').slice(0, 8);
+  return d.length === 8 ? `${d.slice(0, 5)}-${d.slice(5)}` : '';
+}
+
+/** Grava o CEP da rua no cadastro quando o cliente estava com o CEP geral do município. */
+async function persistirCepTomadorSeAjustado(admin, cliente) {
+  if (!cliente) return null;
+  const end = await alinharEnderecoTomador(cliente);
+  if (!end?.cepAjustado) return end;
+  const cepFmt = formatCepDigitos(end.cep);
+  cliente.cep = cepFmt;
+  if (end.localidade) cliente.cidade = end.localidade;
+  if (end.uf) cliente.estado = end.uf;
+  if (admin && cliente.id) {
+    const patch = { cep: cepFmt };
+    if (end.localidade) patch.cidade = end.localidade;
+    if (end.uf) patch.estado = end.uf;
+    const { error } = await admin.from('clientes').update(patch).eq('id', cliente.id);
+    if (error) console.warn('[nfse] gravar cep tomador:', error.message);
+  }
+  return end;
+}
+
 /**
  * Monta DPS nacional (ADN/SEFIN) no leiaute de PRODUÇÃO (NT 004/007).
  *
@@ -225,14 +365,21 @@ async function buildNFSeLayout({ nota, itens, perfil, cliente, config }) {
 
   // E0240: cMun do tomador DEVE ser o município do CEP — sem fallback de cadastro
   // (cadastro antigo com Goiânia + CEP de SP gerava exatamente esse erro).
-  const viaCep = await resolveIbgeMunicipioPorCep(cepTomador);
+  // CEP geral (xxxxx-000) não entra na tabela do ADN; troca pelo CEP da rua.
+  const viaCep = await alinharEnderecoTomador(cliente);
   const cMunToma = viaCep?.ibge || '';
   if (cMunToma.length !== 7) {
     throw new Error(
       `CEP ${cepTomador.slice(0, 5)}-${cepTomador.slice(5)} do cliente "${nomeCliente(cliente)}" não retornou município (IBGE). Confira o CEP no cadastro e tente de novo.`,
     );
   }
-  const cepDps = onlyDigits(cepTomador).padStart(8, '0').slice(0, 8);
+  if (viaCep.cepGenerico && !viaCep.cepAjustado) {
+    const cidade = viaCep.localidade ? ` (${viaCep.localidade}/${viaCep.uf || 'UF'})` : '';
+    throw new Error(
+      `CEP ${cepTomador.slice(0, 5)}-${cepTomador.slice(5)} é o CEP geral do município${cidade} e a NFS-e não aceita esse CEP. Informe logradouro e número do cliente "${nomeCliente(cliente)}" para usar o CEP da rua.`,
+    );
+  }
+  const cepDps = viaCep.cep;
 
   // xml2js preserva ordem das chaves; TCRegTrib exige opSimpNac → regApTribSN → regEspTrib.
   const norm = normalizeRegTribSefin(config);
@@ -308,4 +455,9 @@ async function buildNFSeLayout({ nota, itens, perfil, cliente, config }) {
   };
 }
 
-module.exports = { buildNFSeLayout, resolveIbgeMunicipioPorCep };
+module.exports = {
+  buildNFSeLayout,
+  resolveIbgeMunicipioPorCep,
+  alinharEnderecoTomador,
+  persistirCepTomadorSeAjustado,
+};
