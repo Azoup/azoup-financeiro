@@ -58,31 +58,67 @@ function fromBrasilApi(data) {
   };
 }
 
-/** Consulta CEP: ViaCEP → BrasilAPI → nova tentativa ViaCEP. */
+/** CEP de município (ex.: 13190-000 Monte Mor) que o ViaCEP devolve como erro. */
+function fromAwesomeApi(data) {
+  if (!data || data.status === 400 || data.code === 'not_found') return null;
+  const localidade = String(data.city ?? '').trim();
+  const uf = String(data.state ?? '')
+    .trim()
+    .toUpperCase()
+    .slice(0, 2);
+  if (!localidade || uf.length !== 2) return null;
+  const tipo = String(data.address_type ?? '').trim();
+  const nome = String(data.address_name ?? data.address ?? '').trim();
+  return {
+    localidade,
+    uf,
+    bairro: String(data.district ?? '').trim(),
+    logradouro: [tipo, nome].filter(Boolean).join(' ').trim(),
+  };
+}
+
+function fromApiCep(data) {
+  if (!data || data.ok === false || Number(data.status) >= 400) return null;
+  const localidade = String(data.city ?? '').trim();
+  const uf = String(data.state ?? '')
+    .trim()
+    .toUpperCase()
+    .slice(0, 2);
+  if (!localidade || uf.length !== 2) return null;
+  return {
+    localidade,
+    uf,
+    bairro: String(data.district ?? '').trim(),
+    logradouro: String(data.address ?? '').trim(),
+  };
+}
+
+/** Consulta CEP: ViaCEP → BrasilAPI → AwesomeAPI → ApiCEP → nova tentativa ViaCEP. */
 async function consultarViaCep(cepDigits) {
   const cep = onlyDigits(cepDigits).padStart(8, '0').slice(0, 8);
   if (cep.length !== 8) return null;
+  const hifen = `${cep.slice(0, 5)}-${cep.slice(5)}`;
 
-  try {
-    const via = fromViaCep(await fetchJsonCep(`https://viacep.com.br/ws/${cep}/json/`));
-    if (via) return via;
-  } catch {
-    /* tenta BrasilAPI */
-  }
+  const fontes = [
+    async () => fromViaCep(await fetchJsonCep(`https://viacep.com.br/ws/${cep}/json/`)),
+    async () => fromBrasilApi(await fetchJsonCep(`https://brasilapi.com.br/api/cep/v2/${cep}`)),
+    async () => fromAwesomeApi(await fetchJsonCep(`https://cep.awesomeapi.com.br/json/${cep}`)),
+    async () => fromApiCep(await fetchJsonCep(`https://cdn.apicep.com/file/apicep/${hifen}.json`)),
+    async () => {
+      await new Promise((r) => setTimeout(r, 400));
+      return fromViaCep(await fetchJsonCep(`https://viacep.com.br/ws/${cep}/json/`));
+    },
+  ];
 
-  try {
-    const br = fromBrasilApi(await fetchJsonCep(`https://brasilapi.com.br/api/cep/v2/${cep}`));
-    if (br) return br;
-  } catch {
-    /* ignore */
+  for (const fonte of fontes) {
+    try {
+      const hit = await fonte();
+      if (hit?.localidade) return hit;
+    } catch {
+      /* próxima fonte */
+    }
   }
-
-  try {
-    await new Promise((r) => setTimeout(r, 400));
-    return fromViaCep(await fetchJsonCep(`https://viacep.com.br/ws/${cep}/json/`));
-  } catch {
-    return null;
-  }
+  return null;
 }
 
 /**

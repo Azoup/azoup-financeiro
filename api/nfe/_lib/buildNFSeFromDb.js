@@ -69,7 +69,8 @@ function money2(n) {
 
 /**
  * IBGE do município a partir do CEP.
- * ViaCEP → BrasilAPI → OpenCEP (Vercel às vezes falha em um deles).
+ * ViaCEP → BrasilAPI → AwesomeAPI → OpenCEP.
+ * AwesomeAPI cobre CEP de município (ex.: 13190-000 Monte Mor), que o ViaCEP devolve como erro.
  */
 async function fetchJsonCep(url) {
   const res = await fetch(url, {
@@ -132,9 +133,23 @@ async function resolveIbgeMunicipioPorCep(cep) {
     });
   };
 
+  const fromAwesome = (data) => {
+    if (!data || data.status === 400 || data.code === 'not_found') return null;
+    const tipo = String(data.address_type ?? '').trim();
+    const nome = String(data.address_name ?? data.address ?? '').trim();
+    return normalizeCepResult({
+      ibge: data.city_ibge,
+      logradouro: [tipo, nome].filter(Boolean).join(' '),
+      bairro: data.district,
+      localidade: data.city,
+      uf: data.state,
+    });
+  };
+
   const tentativas = [
     () => fetchJsonCep(`https://viacep.com.br/ws/${digits}/json/`).then(fromVia),
     () => fetchJsonCep(`https://brasilapi.com.br/api/cep/v2/${digits}`).then(fromBrasil),
+    () => fetchJsonCep(`https://cep.awesomeapi.com.br/json/${digits}`).then(fromAwesome),
     () => fetchJsonCep(`https://opencep.com/v1/${digits}`).then(fromOpenCep),
     async () => {
       await new Promise((r) => setTimeout(r, 400));
