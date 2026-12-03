@@ -72,13 +72,53 @@ function money2(n) {
  * ViaCEP → BrasilAPI → AwesomeAPI → OpenCEP.
  * AwesomeAPI cobre CEP de município (ex.: 13190-000 Monte Mor), que o ViaCEP devolve como erro.
  */
+const cacheCep = new Map();
+const cacheMunicipiosUf = new Map();
+
 async function fetchJsonCep(url) {
   const res = await fetch(url, {
-    headers: { Accept: 'application/json' },
-    signal: AbortSignal.timeout(8000),
+    headers: {
+      Accept: 'application/json',
+      'User-Agent': 'Mozilla/5.0 (compatible; SistemaJessica/1.0)',
+    },
+    signal: AbortSignal.timeout(5000),
   });
   if (!res.ok) return null;
-  return res.json();
+  const text = await res.text();
+  if (!text || text.trim().startsWith('<')) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function primeiroComIbge(tarefas) {
+  return new Promise((resolve) => {
+    let pendentes = tarefas.length;
+    if (!pendentes) {
+      resolve(null);
+      return;
+    }
+    let resolvido = false;
+    for (const tarefa of tarefas) {
+      Promise.resolve()
+        .then(tarefa)
+        .then((hit) => {
+          if (!resolvido && hit?.ibge) {
+            resolvido = true;
+            resolve(hit);
+          }
+        })
+        .catch(() => {
+          /* próxima fonte */
+        })
+        .finally(() => {
+          pendentes -= 1;
+          if (!resolvido && pendentes === 0) resolve(null);
+        });
+    }
+  });
 }
 
 function normalizeCepResult({ ibge, logradouro, bairro, localidade, uf }) {
@@ -96,9 +136,34 @@ function normalizeCepResult({ ibge, logradouro, bairro, localidade, uf }) {
   };
 }
 
+async function ibgePorMunicipio(uf, cidade) {
+  const estado = String(uf ?? '')
+    .trim()
+    .toUpperCase()
+    .slice(0, 2);
+  const nome = semAcento(cidade);
+  if (estado.length !== 2 || nome.length < 2) return '';
+  const chave = `${estado}|${nome}`;
+  if (cacheMunicipiosUf.has(chave)) return cacheMunicipiosUf.get(chave);
+  let lista = cacheMunicipiosUf.get(estado);
+  if (!lista) {
+    const data = await fetchJsonCep(
+      `https://servicodados.ibge.gov.br/api/v1/localidades/estados/${estado}/municipios`,
+    );
+    lista = Array.isArray(data) ? data : [];
+    if (lista.length) cacheMunicipiosUf.set(estado, lista);
+  }
+  const hit = lista.find((m) => semAcento(m?.nome) === nome);
+  const code = onlyDigits(hit?.id).slice(0, 7);
+  const ibge = code.length === 7 ? code : '';
+  if (ibge) cacheMunicipiosUf.set(chave, ibge);
+  return ibge;
+}
+
 async function resolveIbgeMunicipioPorCep(cep) {
   const digits = onlyDigits(cep).padStart(8, '0').slice(0, 8);
   if (digits.length !== 8) return null;
+  if (cacheCep.has(digits)) return cacheCep.get(digits);
 
   const fromVia = (data) => {
     if (!data || data.erro) return null;
@@ -146,26 +211,33 @@ async function resolveIbgeMunicipioPorCep(cep) {
     });
   };
 
-  const tentativas = [
+  const fromApiCep = async (data) => {
+    if (!data || data.ok === false || Number(data.status) >= 400) return null;
+    const localidade = String(data.city ?? '').trim();
+    const uf = String(data.state ?? '')
+      .trim()
+      .toUpperCase()
+      .slice(0, 2);
+    const ibge = onlyDigits(data.ibge).slice(0, 7) || (await ibgePorMunicipio(uf, localidade));
+    return normalizeCepResult({
+      ibge,
+      logradouro: data.address,
+      bairro: data.district,
+      localidade,
+      uf,
+    });
+  };
+
+  const hifen = `${digits.slice(0, 5)}-${digits.slice(5)}`;
+  const hit = await primeiroComIbge([
     () => fetchJsonCep(`https://viacep.com.br/ws/${digits}/json/`).then(fromVia),
-    () => fetchJsonCep(`https://brasilapi.com.br/api/cep/v2/${digits}`).then(fromBrasil),
     () => fetchJsonCep(`https://cep.awesomeapi.com.br/json/${digits}`).then(fromAwesome),
     () => fetchJsonCep(`https://opencep.com/v1/${digits}`).then(fromOpenCep),
-    async () => {
-      await new Promise((r) => setTimeout(r, 400));
-      return fromVia(await fetchJsonCep(`https://viacep.com.br/ws/${digits}/json/`));
-    },
-  ];
-
-  for (const tentar of tentativas) {
-    try {
-      const hit = await tentar();
-      if (hit?.ibge) return hit;
-    } catch {
-      /* próxima fonte */
-    }
-  }
-  return null;
+    () => fetchJsonCep(`https://brasilapi.com.br/api/cep/v2/${digits}`).then(fromBrasil),
+    () => fetchJsonCep(`https://cdn.apicep.com/file/apicep/${hifen}.json`).then(fromApiCep),
+  ]);
+  if (hit?.ibge) cacheCep.set(digits, hit);
+  return hit;
 }
 
 function semAcento(s) {
@@ -242,8 +314,16 @@ async function cepDaRuaNoMunicipio(base, cliente) {
   }
   if (!Array.isArray(lista) || !lista.length) return null;
   const numero = numeroCasa(cliente?.numero);
-  const naFaixa = lista.filter((item) => item?.cep && faixaCombina(item.complemento, numero));
-  const pool = naFaixa.length ? naFaixa : [];
+  const validos = lista.filter((item) => item?.cep);
+  const naFaixa = validos.filter((item) => faixaCombina(item.complemento, numero));
+  let pool = naFaixa;
+  if (!pool.length) {
+    // ViaCEP às vezes não manda faixa (ex.: Rua Bahia em Conchas). Uma rua só, ou o bairro, basta.
+    const noBairro = validos.filter((item) => bairroCombina(item.bairro, cliente?.bairro));
+    if (noBairro.length === 1) pool = noBairro;
+    else if (validos.length === 1) pool = validos;
+    else if (noBairro.length > 1) pool = [noBairro[0]];
+  }
   if (!pool.length) return null;
   const noBairro = pool.filter((item) => bairroCombina(item.bairro, cliente?.bairro));
   const escolhido = (noBairro.length ? noBairro : pool)[0];
@@ -260,6 +340,25 @@ async function cepDaRuaNoMunicipio(base, cliente) {
   };
 }
 
+async function enderecoPeloCnpj(cliente) {
+  const doc = onlyDigits(cliente?.cnpj || cliente?.documento);
+  if (doc.length !== 14) return null;
+  const data = await fetchJsonCep(`https://minhareceita.org/${doc}`);
+  if (!data?.logradouro) return null;
+  const tipo = String(data.descricao_tipo_de_logradouro ?? '').trim();
+  const nome = String(data.logradouro ?? '').trim();
+  return {
+    logradouro: [tipo, nome].filter(Boolean).join(' '),
+    numero: String(data.numero ?? '').trim(),
+    bairro: String(data.bairro ?? '').trim(),
+    cidade: String(data.municipio ?? '').trim(),
+    uf: String(data.uf ?? '')
+      .trim()
+      .toUpperCase()
+      .slice(0, 2),
+  };
+}
+
 async function alinharEnderecoTomador(cliente) {
   const digits = onlyDigits(cliente?.cep).padStart(8, '0').slice(0, 8);
   if (digits.length !== 8) return null;
@@ -269,7 +368,23 @@ async function alinharEnderecoTomador(cliente) {
   if (!generico) {
     return { ...base, cep: digits, cepGenerico: false, cepAjustado: false };
   }
-  const rua = await cepDaRuaNoMunicipio(base, cliente);
+  let origem = cliente;
+  let rua = await cepDaRuaNoMunicipio(base, origem);
+  if (!rua) {
+    const receita = await enderecoPeloCnpj(cliente);
+    const mesmaCidade =
+      receita &&
+      (!base.localidade || semAcento(receita.cidade) === semAcento(base.localidade));
+    if (mesmaCidade) {
+      origem = {
+        ...cliente,
+        logradouro: cliente?.logradouro || receita.logradouro,
+        numero: cliente?.numero || receita.numero,
+        bairro: cliente?.bairro || receita.bairro,
+      };
+      rua = await cepDaRuaNoMunicipio(base, origem);
+    }
+  }
   if (!rua) {
     return { ...base, cep: digits, cepGenerico: true, cepAjustado: false };
   }
@@ -281,7 +396,12 @@ async function alinharEnderecoTomador(cliente) {
     rua.localidade,
     rua.ibge,
   );
-  return { ...rua, cepGenerico: true, cepAjustado: true };
+  return {
+    ...rua,
+    numero: String(origem?.numero ?? '').trim(),
+    cepGenerico: true,
+    cepAjustado: true,
+  };
 }
 
 function formatCepDigitos(cep) {
@@ -302,6 +422,18 @@ async function persistirCepTomadorSeAjustado(admin, cliente) {
     const patch = { cep: cepFmt };
     if (end.localidade) patch.cidade = end.localidade;
     if (end.uf) patch.estado = end.uf;
+    if (!String(cliente.logradouro ?? '').trim() && end.logradouro) {
+      cliente.logradouro = end.logradouro;
+      patch.logradouro = end.logradouro;
+    }
+    if (!String(cliente.numero ?? '').trim() && end.numero) {
+      cliente.numero = end.numero;
+      patch.numero = end.numero;
+    }
+    if (!String(cliente.bairro ?? '').trim() && end.bairro) {
+      cliente.bairro = end.bairro;
+      patch.bairro = end.bairro;
+    }
     const { error } = await admin.from('clientes').update(patch).eq('id', cliente.id);
     if (error) console.warn('[nfse] gravar cep tomador:', error.message);
   }
