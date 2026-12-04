@@ -13,6 +13,7 @@ type Props = {
   onClose: () => void;
   onPagar: () => void;
   onEstornarRecebimento?: () => void;
+  onDefinirBanco?: (banco: 'sicoob' | 'c6') => void;
   onAlterarVencimento?: () => void;
   onCancelar?: () => void;
   onReativar?: () => void;
@@ -38,6 +39,7 @@ type Props = {
   cancelBusy?: boolean;
   reativarBusy?: boolean;
   estornarBusy?: boolean;
+  definirBancoBusy?: boolean;
 };
 
 function origemLabel(origem: ContaReceberListRow['origem']): string {
@@ -100,6 +102,7 @@ export function ContaReceberAcoesModal({
   onClose,
   onPagar,
   onEstornarRecebimento,
+  onDefinirBanco,
   onAlterarVencimento,
   onCancelar,
   onReativar,
@@ -125,6 +128,7 @@ export function ContaReceberAcoesModal({
   cancelBusy,
   reativarBusy,
   estornarBusy,
+  definirBancoBusy,
 }: Props) {
   if (!item) return null;
 
@@ -188,6 +192,29 @@ export function ContaReceberAcoesModal({
           <View style={styles.actions}>
             {aberto ? (
               <AcaoRow icon="cash-outline" label="Marcar como pago" onPress={onPagar} accent={colors.orange} />
+            ) : null}
+
+            {pago && item.tipo_emissao !== 'sicoob' && item.tipo_emissao !== 'c6' && onDefinirBanco ? (
+              <>
+                <AcaoRow
+                  icon="business-outline"
+                  label={definirBancoBusy ? 'Definindo banco…' : 'Definir banco Sicoob'}
+                  sub="Classifica o recebimento no sistema. Não registra boleto."
+                  onPress={() => onDefinirBanco('sicoob')}
+                  disabled={definirBancoBusy}
+                  busy={definirBancoBusy}
+                  accent={colors.petroleum}
+                />
+                <AcaoRow
+                  icon="business-outline"
+                  label={definirBancoBusy ? 'Definindo banco…' : 'Definir banco C6'}
+                  sub="Classifica o recebimento no sistema. Não registra boleto."
+                  onPress={() => onDefinirBanco('c6')}
+                  disabled={definirBancoBusy}
+                  busy={definirBancoBusy}
+                  accent="#1a1a2e"
+                />
+              </>
             ) : null}
 
             {podeEstornar ? (

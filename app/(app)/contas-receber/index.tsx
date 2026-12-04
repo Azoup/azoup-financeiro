@@ -9,6 +9,7 @@ import { useAuth } from '@/context/AuthContext';
 import { useEmpresaFiltro } from '@/context/EmpresaFiltroContext';
 import { useDebounce } from '@/hooks/useDebounce';
 import {
+  definirBancoCobrancaPaga,
   fetchBoletoParcelaById,
   fetchContasReceberPagina,
   repararBoletosPagosInconsistentes,
@@ -80,12 +81,13 @@ import Toast from 'react-native-toast-message';
 
 type OrigemFiltro = 'todos' | ContaReceberOrigem;
 type SituacaoFiltro = 'todos' | ContaReceberSituacao;
-type BancoFiltro = 'todos' | 'sicoob' | 'c6';
+type BancoFiltro = 'todos' | 'sicoob' | 'c6' | 'sem_banco';
 
 const BANCO_OPTS: { id: BancoFiltro; label: string }[] = [
   { id: 'todos', label: 'Todos' },
   { id: 'sicoob', label: 'Sicoob' },
   { id: 'c6', label: 'C6' },
+  { id: 'sem_banco', label: 'Sem banco' },
 ];
 
 const ORIGEM_OPTS: { id: OrigemFiltro; label: string }[] = [
@@ -183,6 +185,7 @@ export default function ContasReceberScreen() {
   const [cancelBusyId, setCancelBusyId] = useState<string | null>(null);
   const [reativarBusyId, setReativarBusyId] = useState<string | null>(null);
   const [estornarBusyId, setEstornarBusyId] = useState<string | null>(null);
+  const [definirBancoBusyId, setDefinirBancoBusyId] = useState<string | null>(null);
   const [nomeBeneficiario, setNomeBeneficiario] = useState<string | null>(null);
   const [acoesItem, setAcoesItem] = useState<ContaReceberListRow | null>(null);
   const [vencimentoItem, setVencimentoItem] = useState<ContaReceberListRow | null>(null);
@@ -804,6 +807,27 @@ export default function ContasReceberScreen() {
       Toast.show({ type: 'error', text1: (e as Error).message });
     } finally {
       setEstornarBusyId(null);
+    }
+  };
+
+  const definirBanco = async (banco: 'sicoob' | 'c6') => {
+    const item = acoesItem;
+    if (!user?.id || !item) return;
+    if (item.situacao_cobranca !== 'pago') return;
+    if (item.tipo_emissao === 'sicoob' || item.tipo_emissao === 'c6') return;
+    setDefinirBancoBusyId(item.id);
+    try {
+      await definirBancoCobrancaPaga(user.id, item.id, banco);
+      fecharAcoes();
+      await refreshLista();
+      Toast.show({
+        type: 'success',
+        text1: banco === 'c6' ? 'Banco definido: C6.' : 'Banco definido: Sicoob.',
+      });
+    } catch (e) {
+      Toast.show({ type: 'error', text1: (e as Error).message });
+    } finally {
+      setDefinirBancoBusyId(null);
     }
   };
 
@@ -1460,6 +1484,7 @@ export default function ContasReceberScreen() {
         onClose={fecharAcoes}
         onPagar={() => void iniciarPagamento()}
         onEstornarRecebimento={() => void estornarRecebimento()}
+        onDefinirBanco={(banco) => void definirBanco(banco)}
         onAlterarVencimento={abrirAlterarVencimento}
         onCancelar={() => void cancelarBoleto()}
         onReativar={() => void reativarBoleto()}
@@ -1502,6 +1527,7 @@ export default function ContasReceberScreen() {
         cancelBusy={acoesItem != null && cancelBusyId === acoesItem.id}
         reativarBusy={acoesItem != null && reativarBusyId === acoesItem.id}
         estornarBusy={acoesItem != null && estornarBusyId === acoesItem.id}
+        definirBancoBusy={acoesItem != null && definirBancoBusyId === acoesItem.id}
       />
 
       <AlterarVencimentoBoletoModal

@@ -1199,8 +1199,8 @@ export type ContasReceberConsulta = {
   pagamentoAte?: string | null;
   /** Código do segmento do cliente. `todos` ou vazio não filtra. */
   segmentoCodigo?: string | null;
-  /** Banco do boleto. `todos` inclui também os ainda sem registro. */
-  banco?: 'todos' | 'sicoob' | 'c6';
+  /** Banco do boleto. `todos` inclui os sem banco. `sem_banco` só o carnê informativo. */
+  banco?: 'todos' | 'sicoob' | 'c6' | 'sem_banco';
   emitenteId?: string | null;
   /** `pendente` aparece na tela como Registrando. */
   statusRegistro?: 'pendente';
@@ -1572,6 +1572,7 @@ function aplicarFiltrosBoleto(
   else if (opts.origem && opts.origem !== 'todos') query = query.eq('origem', opts.origem);
   if (opts.emitenteId) query = query.eq('emitente_id', opts.emitenteId);
   if (opts.banco === 'sicoob' || opts.banco === 'c6') query = query.eq('tipo_emissao', opts.banco);
+  else if (opts.banco === 'sem_banco') query = query.eq('tipo_emissao', 'informativo');
   if (opts.statusRegistro) query = query.eq('status_registro', opts.statusRegistro);
   if (opts.vencimentoDe) query = query.gte('data_vencimento', opts.vencimentoDe);
   if (opts.vencimentoAte) query = query.lte('data_vencimento', opts.vencimentoAte);
@@ -1924,6 +1925,40 @@ export async function fetchContasReceberLista(userId: string): Promise<ContaRece
     rows.push(...proxima.rows);
   }
   return rows;
+}
+
+/**
+ * Classifica uma cobrança paga que ainda não tem banco.
+ * Só muda o tipo no sistema. Não registra boleto no Sicoob nem no C6.
+ */
+export async function definirBancoCobrancaPaga(
+  userId: string,
+  boletoId: string,
+  banco: 'sicoob' | 'c6',
+): Promise<void> {
+  const { data, error } = await supabase
+    .from('boletos_parcela_venda')
+    .select('id, tipo_emissao, nosso_numero_banco, c6_boleto_id')
+    .eq('id', boletoId)
+    .eq('user_id', userId)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) throw new Error('Cobrança não encontrada.');
+  const tipo = String((data as { tipo_emissao?: string | null }).tipo_emissao ?? '');
+  if (tipo === 'sicoob' || tipo === 'c6') {
+    throw new Error('Esta cobrança já tem banco.');
+  }
+  const row = data as { nosso_numero_banco?: string | null; c6_boleto_id?: string | null };
+  if (row.nosso_numero_banco || row.c6_boleto_id) {
+    throw new Error('Este boleto já está registrado no banco.');
+  }
+  const { error: up } = await supabase
+    .from('boletos_parcela_venda')
+    .update({ tipo_emissao: banco })
+    .eq('id', boletoId)
+    .eq('user_id', userId)
+    .eq('tipo_emissao', 'informativo');
+  if (up) throw new Error(up.message);
 }
 
 export async function fetchBoletoParcelaById(
