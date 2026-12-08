@@ -37,26 +37,71 @@ function numeroBanco(valor) {
   return Number.isFinite(n) ? n : 0;
 }
 
+function primeiroPositivo(valores) {
+  for (const valor of valores) {
+    const n = numeroBanco(valor);
+    if (n > 0) return n;
+  }
+  return 0;
+}
+
+/** Multa e juros que o pagador quitou, além do título. A tarifa do banco não entra. */
+function encargosPagosPeloCliente(titulo, fallbackFace) {
+  const mora = primeiroPositivo([
+    titulo?.valorMoraAtual,
+    titulo?.valorMora,
+    titulo?.valorJurosMora,
+    titulo?.valorJuros,
+  ]);
+  const multa = primeiroPositivo([
+    titulo?.valorMultaAtual,
+    titulo?.valorMulta,
+    titulo?.valorMultaPago,
+  ]);
+  const outros = primeiroPositivo([titulo?.valorOutrosAcrescimos, titulo?.valorOutroAcrescimo]);
+  const campos = mora + multa + outros;
+  if (campos > 0) return Math.round(campos * 100) / 100;
+
+  const face = numeroBanco(titulo?.valorTitulo) || numeroBanco(fallbackFace);
+  const tarifa = numeroBanco(titulo?.valorTarifaMovimento);
+  const liquido = numeroBanco(titulo?.valorLiquido);
+  const creditado =
+    liquido > 0
+      ? tarifa > 0
+        ? centavosParaReais(reaisParaCentavos(liquido) + reaisParaCentavos(tarifa))
+        : liquido
+      : 0;
+  const informado = primeiroPositivo([
+    titulo?.valorPago,
+    titulo?.valorCobrado,
+    titulo?.valorTituloAtualizado,
+  ]);
+  const acima = Math.max(creditado, informado);
+  if (face > 0 && reaisParaCentavos(acima) > reaisParaCentavos(face)) {
+    return centavosParaReais(reaisParaCentavos(acima) - reaisParaCentavos(face));
+  }
+  return 0;
+}
+
 /** Valor que o pagador quitou. Desconto e abatimento entram; a tarifa do banco não. */
 function valorPagoPeloCliente(titulo, fallback) {
   const face = numeroBanco(titulo?.valorTitulo) || numeroBanco(fallback);
   const desconto = numeroBanco(titulo?.valorDesconto);
   const abatimento = numeroBanco(titulo?.valorAbatimento);
-  const acrescimo =
-    numeroBanco(titulo?.valorMora) +
-    numeroBanco(titulo?.valorMoraAtual) +
-    numeroBanco(titulo?.valorMultaAtual) +
-    numeroBanco(titulo?.valorOutrosAcrescimos ?? titulo?.valorOutroAcrescimo);
+  const acrescimo = encargosPagosPeloCliente(titulo, face);
+  if (desconto > 0 || abatimento > 0) {
+    const pago = centavosParaReais(
+      reaisParaCentavos(face) -
+        reaisParaCentavos(desconto) -
+        reaisParaCentavos(abatimento) +
+        reaisParaCentavos(acrescimo),
+    );
+    if (pago > 0) return pago;
+  }
   const tarifa = numeroBanco(titulo?.valorTarifaMovimento);
   const liquido = numeroBanco(titulo?.valorLiquido);
   const atualizado = numeroBanco(titulo?.valorTituloAtualizado);
   const cobrado = numeroBanco(titulo?.valorCobrado);
-  if (desconto > 0 || abatimento > 0) {
-    const pago = centavosParaReais(
-      reaisParaCentavos(face) - reaisParaCentavos(desconto) - reaisParaCentavos(abatimento) + reaisParaCentavos(acrescimo),
-    );
-    if (pago > 0) return pago;
-  }
   if (cobrado > 0 && reaisParaCentavos(face) - reaisParaCentavos(cobrado) >= 500) return cobrado;
   const creditado =
     liquido > 0 ? (tarifa > 0 ? centavosParaReais(reaisParaCentavos(liquido) + reaisParaCentavos(tarifa)) : liquido) : 0;
@@ -66,7 +111,30 @@ function valorPagoPeloCliente(titulo, fallback) {
     .filter((v) => reaisParaCentavos(face) - reaisParaCentavos(v) >= 500)
     .sort((a, b) => b - a)[0];
   if (candidato) return candidato;
+  if (acrescimo > 0 && face > 0) {
+    return centavosParaReais(reaisParaCentavos(face) + reaisParaCentavos(acrescimo));
+  }
   return face > 0 ? face : numeroBanco(fallback);
+}
+
+function tituloDoPayload(payload) {
+  if (!payload || typeof payload !== 'object') return {};
+  if (payload.resultado && typeof payload.resultado === 'object' && !Array.isArray(payload.resultado)) {
+    return { ...payload, ...payload.resultado };
+  }
+  return payload;
+}
+
+function jurosDoPagamento(boleto, dados) {
+  const titulo = tituloDoPayload(dados?.payload);
+  const face = numeroBanco(titulo?.valorTitulo) || numeroBanco(boleto?.valor_documento);
+  const dosCampos = encargosPagosPeloCliente(titulo, face);
+  if (dosCampos > 0) return dosCampos;
+  const pago = numeroBanco(dados?.valorPago);
+  if (face > 0 && reaisParaCentavos(pago) > reaisParaCentavos(face)) {
+    return centavosParaReais(reaisParaCentavos(pago) - reaisParaCentavos(face));
+  }
+  return 0;
 }
 
 function nextParcelaStatus(valor, valorPago) {
@@ -223,13 +291,76 @@ async function aplicarDescontoRecebido(admin, userId, boleto, valorRecebido, dat
   return { aplicado: false };
 }
 
-async function registrarBaixaMensalidade(admin, userId, boleto, { dataPagamento, valorPago, origem, payload }) {
+async function aplicarJurosRecebido(admin, boleto, jurosReais) {
+  const jurosCent = reaisParaCentavos(jurosReais);
+  if (jurosCent <= 0) return { aplicado: false };
+  const juros = centavosParaReais(jurosCent);
+
+  if (boleto.mensalidade_id) {
+    const { data: mens } = await admin
+      .from('mensalidades')
+      .select('id, juros')
+      .eq('id', boleto.mensalidade_id)
+      .maybeSingle();
+    if (!mens || reaisParaCentavos(mens.juros) >= jurosCent) return { aplicado: false };
+    const { error } = await admin.from('mensalidades').update({ juros }).eq('id', mens.id);
+    if (error) {
+      if (/juros|column|schema cache/i.test(error.message)) return { aplicado: false };
+      throw new Error(error.message);
+    }
+    const { data: pags } = await admin
+      .from('pagamentos_mensalidades')
+      .select('id, juros')
+      .eq('mensalidade_id', mens.id)
+      .order('data_pagamento', { ascending: false })
+      .limit(1);
+    const alvo = pags?.[0];
+    if (alvo && reaisParaCentavos(alvo.juros) < jurosCent) {
+      await admin.from('pagamentos_mensalidades').update({ juros }).eq('id', alvo.id);
+    }
+    return { aplicado: true, juros };
+  }
+
+  if (boleto.parcela_id) {
+    const { data: parcela } = await admin
+      .from('parcelas_venda')
+      .select('id, juros')
+      .eq('id', boleto.parcela_id)
+      .maybeSingle();
+    if (!parcela || reaisParaCentavos(parcela.juros) >= jurosCent) return { aplicado: false };
+    const { error } = await admin.from('parcelas_venda').update({ juros }).eq('id', parcela.id);
+    if (error) {
+      if (/juros|column|schema cache/i.test(error.message)) return { aplicado: false };
+      throw new Error(error.message);
+    }
+    return { aplicado: true, juros };
+  }
+
+  return { aplicado: false };
+}
+
+function principalEJuros(valorPago, jurosInformado, valorTitulo) {
+  let jurosCent = reaisParaCentavos(jurosInformado);
+  let informado = reaisParaCentavos(valorPago);
+  const faceCent = reaisParaCentavos(valorTitulo);
+  if (jurosCent > 0 && faceCent > 0 && informado >= faceCent + jurosCent) {
+    informado -= jurosCent;
+  } else if (jurosCent === 0 && faceCent > 0 && informado > faceCent) {
+    jurosCent = informado - faceCent;
+    informado = faceCent;
+  }
+  return { principalCent: Math.max(0, informado), jurosCent };
+}
+
+async function registrarBaixaMensalidade(admin, userId, boleto, { dataPagamento, valorPago, juros, origem, payload }) {
   const { data: mens, error } = await admin.from('mensalidades').select('*').eq('id', boleto.mensalidade_id).eq('user_id', userId).single();
   if (error || !mens) throw new Error('Mensalidade não encontrada para baixa automática.');
 
   const forma = formaPagamentoBanco(origem);
-  if (reaisParaCentavos(valorPago) > 0 && reaisParaCentavos(valorPago) < reaisParaCentavos(mens.valor)) {
-    const desconto = await aplicarDescontoRecebido(admin, userId, boleto, valorPago, dataPagamento, origem);
+  const partes = principalEJuros(valorPago, juros, mens.valor);
+  const principalReais = centavosParaReais(partes.principalCent);
+  if (partes.principalCent > 0 && partes.principalCent < reaisParaCentavos(mens.valor)) {
+    const desconto = await aplicarDescontoRecebido(admin, userId, boleto, principalReais, dataPagamento, origem);
     if (desconto.aplicado) {
       await admin.from('historico_boleto_sicoob').insert({
         boleto_id: boleto.id,
@@ -249,32 +380,52 @@ async function registrarBaixaMensalidade(admin, userId, boleto, { dataPagamento,
   if (pagoCent >= valorCent) {
     await admin.from('boletos_parcela_venda').update({ status_registro: 'pago', data_liquidacao_sicoob: dataPagamento }).eq('id', boleto.id);
     await marcarTituloPagoSeAberto(admin, boleto, dataPagamento);
+    const jurosAplicados = await aplicarJurosRecebido(admin, boleto, centavosParaReais(partes.jurosCent));
+    if (jurosAplicados.aplicado) return { baixado: true, motivo: 'juros_banco', juros: jurosAplicados.juros };
     return { baixado: false, motivo: 'mensalidade_ja_quitada' };
   }
 
-  const aplicar = Math.min(valorCent - pagoCent, reaisParaCentavos(valorPago));
+  const aplicar = Math.min(valorCent - pagoCent, partes.principalCent);
   const valorAplicarReais = centavosParaReais(aplicar);
+  const jurosReais = partes.jurosCent > 0 ? centavosParaReais(partes.jurosCent) : 0;
+  const obs = jurosReais
+    ? `Baixa automática ${forma} (${origem}). Juros/multa: R$ ${jurosReais.toFixed(2).replace('.', ',')}`
+    : `Baixa automática ${forma} (${origem})`;
 
-  const { error: payErr } = await admin.from('pagamentos_mensalidades').insert({
+  const payRow = {
     mensalidade_id: mens.id,
     valor_pago: valorAplicarReais,
     data_pagamento: dataPagamento,
     forma_pagamento: forma,
-    observacao: `Baixa automática ${forma} (${origem})`,
+    observacao: obs,
     usuario_id: userId,
-  });
+  };
+  if (jurosReais > 0) payRow.juros = jurosReais;
+  let { error: payErr } = await admin.from('pagamentos_mensalidades').insert(payRow);
+  if (payErr && jurosReais > 0 && /juros|column|schema cache/i.test(payErr.message)) {
+    delete payRow.juros;
+    ({ error: payErr } = await admin.from('pagamentos_mensalidades').insert(payRow));
+  }
   if (payErr) throw new Error(payErr.message);
 
   const novoPago = centavosParaReais(pagoCent + aplicar);
   const status = nextMensalidadeStatus(mens.valor, novoPago);
+  const novoJuros = centavosParaReais(reaisParaCentavos(mens.juros) + partes.jurosCent);
 
-  await admin.from('mensalidades').update({
+  const updateRow = {
     valor_pago: novoPago,
     data_pagamento: dataPagamento,
     forma_pagamento: forma,
-    observacao_pagamento: `Baixa automática ${forma} (${origem})`,
+    observacao_pagamento: obs,
     status,
-  }).eq('id', mens.id);
+  };
+  if (partes.jurosCent > 0) updateRow.juros = novoJuros;
+  let { error: upErr } = await admin.from('mensalidades').update(updateRow).eq('id', mens.id);
+  if (upErr && partes.jurosCent > 0 && /juros|column|schema cache/i.test(upErr.message)) {
+    delete updateRow.juros;
+    ({ error: upErr } = await admin.from('mensalidades').update(updateRow).eq('id', mens.id));
+  }
+  if (upErr) throw new Error(upErr.message);
 
   await admin.from('boletos_parcela_venda').update({
     status_registro: 'pago',
@@ -293,7 +444,7 @@ async function registrarBaixaMensalidade(admin, userId, boleto, { dataPagamento,
   return { baixado: true, tipo: 'mensalidade', mensalidadeId: mens.id };
 }
 
-async function registrarBaixaVenda(admin, userId, boleto, { dataPagamento, valorPago, origem, payload }) {
+async function registrarBaixaVenda(admin, userId, boleto, { dataPagamento, valorPago, juros, origem, payload }) {
   if (!boleto.parcela_id || !boleto.venda_id) {
     throw new Error('Boleto de venda sem parcela vinculada.');
   }
@@ -307,8 +458,10 @@ async function registrarBaixaVenda(admin, userId, boleto, { dataPagamento, valor
     .single();
   if (pErr || !parcela) throw new Error('Parcela não encontrada para baixa automática.');
 
-  if (reaisParaCentavos(valorPago) > 0 && reaisParaCentavos(valorPago) < reaisParaCentavos(parcela.valor)) {
-    const desconto = await aplicarDescontoRecebido(admin, userId, boleto, valorPago, dataPagamento, origem);
+  const partes = principalEJuros(valorPago, juros, parcela.valor);
+  const principalReais = centavosParaReais(partes.principalCent);
+  if (partes.principalCent > 0 && partes.principalCent < reaisParaCentavos(parcela.valor)) {
+    const desconto = await aplicarDescontoRecebido(admin, userId, boleto, principalReais, dataPagamento, origem);
     if (desconto.aplicado) {
       await admin.from('historico_boleto_sicoob').insert({
         boleto_id: boleto.id,
@@ -326,23 +479,37 @@ async function registrarBaixaVenda(admin, userId, boleto, { dataPagamento, valor
   if (pagoCent >= valorCent) {
     await admin.from('boletos_parcela_venda').update({ status_registro: 'pago', data_liquidacao_sicoob: dataPagamento }).eq('id', boleto.id);
     await marcarTituloPagoSeAberto(admin, boleto, dataPagamento);
+    const jurosAplicados = await aplicarJurosRecebido(admin, boleto, centavosParaReais(partes.jurosCent));
+    if (jurosAplicados.aplicado) return { baixado: true, motivo: 'juros_banco', juros: jurosAplicados.juros };
     return { baixado: false, motivo: 'parcela_ja_quitada' };
   }
 
-  const aplicar = Math.min(valorCent - pagoCent, reaisParaCentavos(valorPago));
+  const aplicar = Math.min(valorCent - pagoCent, partes.principalCent);
   const valorAplicarReais = centavosParaReais(aplicar);
+  const jurosReais = partes.jurosCent > 0 ? centavosParaReais(partes.jurosCent) : 0;
+  const obs = jurosReais
+    ? `Baixa automática ${forma} (${origem}). Juros/multa: R$ ${jurosReais.toFixed(2).replace('.', ',')}`
+    : `Baixa automática ${forma} (${origem})`;
 
-  const { data: payIns, error: payErr } = await admin
-    .from('pagamentos_venda')
-    .insert({
-      venda_id: boleto.venda_id,
-      user_id: userId,
-      data_pagamento: dataPagamento,
-      valor_pago: valorAplicarReais,
-      observacao: `Baixa automática ${forma} (${origem})`,
-    })
-    .select('id')
-    .single();
+  const payRow = {
+    venda_id: boleto.venda_id,
+    user_id: userId,
+    data_pagamento: dataPagamento,
+    valor_pago: valorAplicarReais,
+    observacao: obs,
+  };
+  if (jurosReais > 0) payRow.juros = jurosReais;
+  let payIns = null;
+  let payErr = null;
+  const inserido = await admin.from('pagamentos_venda').insert(payRow).select('id').single();
+  payIns = inserido.data;
+  payErr = inserido.error;
+  if (payErr && jurosReais > 0 && /juros|column|schema cache/i.test(payErr.message)) {
+    delete payRow.juros;
+    const retry = await admin.from('pagamentos_venda').insert(payRow).select('id').single();
+    payIns = retry.data;
+    payErr = retry.error;
+  }
   if (payErr || !payIns) throw new Error(payErr?.message ?? 'Erro ao registrar pagamento da venda.');
 
   const { error: linkErr } = await admin.from('pagamento_parcelas').insert({
@@ -357,7 +524,15 @@ async function registrarBaixaVenda(admin, userId, boleto, { dataPagamento, valor
 
   const novoPago = centavosParaReais(pagoCent + aplicar);
   const status = nextParcelaStatus(parcela.valor, novoPago);
-  await admin.from('parcelas_venda').update({ valor_pago: novoPago, status }).eq('id', parcela.id);
+  const novoJuros = centavosParaReais(reaisParaCentavos(parcela.juros) + partes.jurosCent);
+  const parcUpdate = { valor_pago: novoPago, status };
+  if (partes.jurosCent > 0) parcUpdate.juros = novoJuros;
+  let { error: parcErr } = await admin.from('parcelas_venda').update(parcUpdate).eq('id', parcela.id);
+  if (parcErr && partes.jurosCent > 0 && /juros|column|schema cache/i.test(parcErr.message)) {
+    delete parcUpdate.juros;
+    ({ error: parcErr } = await admin.from('parcelas_venda').update(parcUpdate).eq('id', parcela.id));
+  }
+  if (parcErr) throw new Error(parcErr.message);
 
   await atualizarStatusVenda(admin, boleto.venda_id, userId);
   await admin.from('vendas_financeiro_log').insert({
@@ -390,6 +565,7 @@ async function registrarBaixaVenda(admin, userId, boleto, { dataPagamento, valor
 }
 
 async function aplicarBaixaBoleto(admin, userId, boleto, dadosPagamento) {
+  const juros = jurosDoPagamento(boleto, dadosPagamento);
   if (boleto.status_registro === 'pago' || boleto.status_registro === 'baixado') {
     if (boleto.status_registro === 'pago') {
       const desconto = await aplicarDescontoRecebido(
@@ -401,6 +577,8 @@ async function aplicarBaixaBoleto(admin, userId, boleto, dadosPagamento) {
         dadosPagamento.origem ?? 'SICOOB',
       );
       if (desconto.aplicado) return { baixado: true, motivo: 'desconto_banco', valor: desconto.valor };
+      const jurosAplicados = await aplicarJurosRecebido(admin, boleto, juros);
+      if (jurosAplicados.aplicado) return { baixado: true, motivo: 'juros_banco', juros: jurosAplicados.juros };
     }
     return { baixado: false, motivo: 'boleto_ja_baixado' };
   }
@@ -420,17 +598,20 @@ async function aplicarBaixaBoleto(admin, userId, boleto, dadosPagamento) {
       dadosPagamento.origem ?? 'SICOOB',
     );
     if (desconto.aplicado) return { baixado: true, motivo: 'desconto_banco', valor: desconto.valor };
+    const jurosAplicados = await aplicarJurosRecebido(admin, boleto, juros);
     await admin.from('boletos_parcela_venda').update({
       status_registro: 'pago',
       data_liquidacao_sicoob: dadosPagamento.dataPagamento,
     }).eq('id', boleto.id);
     await marcarTituloPagoSeAberto(admin, boleto, dadosPagamento.dataPagamento);
+    if (jurosAplicados.aplicado) return { baixado: true, motivo: 'juros_banco', juros: jurosAplicados.juros };
     return { baixado: false, motivo: 'titulo_ja_quitado' };
   }
 
   const ctx = {
     dataPagamento: dadosPagamento.dataPagamento,
     valorPago: dadosPagamento.valorPago ?? boleto.valor_documento,
+    juros,
     origem: dadosPagamento.origem ?? 'SICOOB',
     payload: dadosPagamento.payload ?? null,
   };
