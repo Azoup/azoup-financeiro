@@ -31,6 +31,7 @@ import {
   formatMesAnoBR,
   isoRangeMesCalendario,
   labelMesAnoBR,
+  listarMesesIntervalo,
   mesAnoAtualBR,
   mesAnoFromISO,
   parseISODate,
@@ -107,6 +108,9 @@ export default function GerarMensalidadeScreen() {
   const [selectedCache, setSelectedCache] = useState<Map<string, ClienteListItem>>(new Map());
   const [percentStr, setPercentStr] = useState('');
   const [competencia, setCompetencia] = useState('');
+  const [gerarPeriodo, setGerarPeriodo] = useState(false);
+  const [periodoDeStr, setPeriodoDeStr] = useState('');
+  const [periodoAteStr, setPeriodoAteStr] = useState('');
   const [ultimosVencimento, setUltimosVencimento] = useState<Map<string, string>>(new Map());
   const [pagina, setPagina] = useState(1);
   const [valoresTemporarios, setValoresTemporarios] = useState<Record<string, number>>({});
@@ -219,6 +223,26 @@ export default function GerarMensalidadeScreen() {
     [rows, selected],
   );
 
+  const clienteUnicoSelecionado = useMemo(() => {
+    if (selected.size !== 1) return null;
+    const id = [...selected][0];
+    return rows.find((r) => r.id === id) ?? selectedCache.get(id) ?? null;
+  }, [rows, selected, selectedCache]);
+
+  const periodoDisponivel =
+    clienteUnicoSelecionado != null &&
+    normalizeTipoFaturamento(clienteUnicoSelecionado.tipo_faturamento) !== 'anual';
+
+  const periodoLigado = gerarPeriodo && periodoDisponivel;
+
+  const mesesDoPeriodo = useMemo(() => {
+    if (!periodoLigado) return null;
+    const de = parseMesAnoBR(periodoDeStr);
+    const ate = parseMesAnoBR(periodoAteStr);
+    if (!de || !ate) return null;
+    return listarMesesIntervalo(de, ate);
+  }, [periodoLigado, periodoDeStr, periodoAteStr]);
+
   const selecionadosForaDoFiltro = useMemo(() => {
     if (selected.size === 0) return 0;
     const rowSet = new Set(rows.map((r) => r.id));
@@ -252,6 +276,13 @@ export default function GerarMensalidadeScreen() {
       for (const [id, r] of selectedCache) byId.set(id, r);
       return ids.map((id) => byId.get(id)).filter((r): r is ClienteListItem => Boolean(r));
     })();
+    if (periodoLigado && clienteUnicoSelecionado) {
+      const base =
+        (valoresTemporarios[clienteUnicoSelecionado.id] ??
+          Number(clienteUnicoSelecionado.valor_mensalidade)) ||
+        0;
+      return base * (mesesDoPeriodo?.length ?? 0);
+    }
     return resolvidos.reduce((total, row) => {
       const base = (valoresTemporarios[row.id] ?? Number(row.valor_mensalidade)) || 0;
       if (normalizeTipoFaturamento(row.tipo_faturamento) === 'anual') {
@@ -261,9 +292,19 @@ export default function GerarMensalidadeScreen() {
       }
       return total + base;
     }, 0);
-  }, [rows, selected, selectedCache, targetIds, valoresTemporarios]);
+  }, [
+    rows,
+    selected,
+    selectedCache,
+    targetIds,
+    valoresTemporarios,
+    periodoLigado,
+    clienteUnicoSelecionado,
+    mesesDoPeriodo,
+  ]);
 
   const qtdCobrancasPrevistas = useMemo(() => {
+    if (periodoLigado) return mesesDoPeriodo?.length ?? 0;
     const ids = selected.size > 0 ? [...selected] : targetIds;
     const byId = new Map<string, ClienteListItem>();
     for (const r of rows) byId.set(r.id, r);
@@ -276,7 +317,11 @@ export default function GerarMensalidadeScreen() {
       }
       return acc + 1;
     }, 0);
-  }, [rows, selected, selectedCache, targetIds]);
+  }, [rows, selected, selectedCache, targetIds, periodoLigado, mesesDoPeriodo]);
+
+  useEffect(() => {
+    if (!periodoDisponivel) setGerarPeriodo(false);
+  }, [periodoDisponivel]);
 
   useEffect(() => {
     setPagina(1);
@@ -597,13 +642,15 @@ export default function GerarMensalidadeScreen() {
           visibilityTime: 8000,
         });
       }
+      const dePeriodo = periodoLigado ? parseMesAnoBR(periodoDeStr) : null;
+      const atePeriodo = periodoLigado ? parseMesAnoBR(periodoAteStr) : null;
       const { criados, ignorados, semVencimento, duplicados, avisoBoleto, avisoEmail, nf, falhas } =
         await criarMensalidadesGeradasLote({
         userId: user.id,
         clienteIds: ids,
         valoresPorCliente: valoresTemporarios,
         dataVencimentoOverride: null,
-        competencia: competencia.trim() || null,
+        competencia: periodoLigado ? null : competencia.trim() || null,
         gerarNotaFiscal: emitirNota,
         gerarBoleto: !somenteAReceber,
         emitenteId: emitenteId || null,
@@ -611,12 +658,18 @@ export default function GerarMensalidadeScreen() {
         usarEmitenteDoCliente,
         descricaoServico: discriminacao?.trim() || null,
         proximaGeracaoMes,
+        periodo:
+          periodoLigado && dePeriodo && atePeriodo ? { de: dePeriodo, ate: atePeriodo } : null,
       });
       const extras: string[] = [];
       if (ignorados > 0) extras.push(`${ignorados} sem valor de mensalidade`);
       if (semVencimento > 0) extras.push(`${semVencimento} sem dia de vencimento no cadastro`);
       if (duplicados > 0) {
-        extras.push(`${duplicados} já tinham cobrança neste vencimento (não duplicado)`);
+        extras.push(
+          periodoLigado
+            ? `${duplicados} já tinham cobrança neste mês (não duplicado)`
+            : `${duplicados} já tinham cobrança neste vencimento (não duplicado)`,
+        );
       }
       if (emitirNota && nf) {
         extras.push(`${nf.emitidas} NFS-e autorizada(s)`);
@@ -693,6 +746,14 @@ export default function GerarMensalidadeScreen() {
   };
 
   const sugerirProximaGeracao = () => {
+    if (periodoLigado) {
+      const ate = parseMesAnoBR(periodoAteStr);
+      if (ate) {
+        const prox = addMonthsMesAno(ate.year, ate.month, 1);
+        setProximaGeracaoStr(formatMesAnoBR(prox.year, prox.month));
+        return;
+      }
+    }
     const ids = selected.size > 0 ? [...selected] : targetIds;
     const byId = new Map<string, ClienteListItem>();
     for (const r of rows) byId.set(r.id, r);
@@ -720,7 +781,42 @@ export default function GerarMensalidadeScreen() {
       });
       return false;
     }
+    if (periodoLigado) {
+      const de = parseMesAnoBR(periodoDeStr);
+      const ate = parseMesAnoBR(periodoAteStr);
+      if (!de || !ate || !listarMesesIntervalo(de, ate)) {
+        Toast.show({
+          type: 'error',
+          text1: 'Informe o período (MM/AAAA)',
+          text2: 'Do mês inicial ao final, no máximo 24 meses. Ex.: 03/2027 a 12/2027.',
+        });
+        return false;
+      }
+    }
     return true;
+  };
+
+  const mascararMesAno = (t: string) => t.replace(/[^\d/]/g, '').slice(0, 7);
+
+  const aoMudarPeriodoAte = (t: string) => {
+    const valor = mascararMesAno(t);
+    setPeriodoAteStr(valor);
+    const parsed = parseMesAnoBR(valor);
+    if (!parsed) return;
+    const prox = addMonthsMesAno(parsed.year, parsed.month, 1);
+    setProximaGeracaoStr(formatMesAnoBR(prox.year, prox.month));
+  };
+
+  const aoLigarPeriodo = (ligado: boolean) => {
+    setGerarPeriodo(ligado);
+    if (!ligado || !clienteUnicoSelecionado || periodoDeStr.trim()) return;
+    const prox = vencimentoPorCliente(
+      clienteUnicoSelecionado.id,
+      clienteUnicoSelecionado.dia_vencimento ?? null,
+      clienteUnicoSelecionado.data_inicio ?? null,
+    );
+    if (!prox) return;
+    setPeriodoDeStr(formatMesAnoBR(prox.getFullYear(), prox.getMonth() + 1));
   };
 
   const onAbrirEnviar = () => {
@@ -941,6 +1037,69 @@ export default function GerarMensalidadeScreen() {
           <Text style={styles.hint}>
             Paralisados (cadastro › Paralisado até) ficam fora da lista até a data passar.
           </Text>
+          <View style={styles.switchRow}>
+            <Text style={[styles.label, { flex: 1 }]}>Gerar vários meses</Text>
+            <View style={styles.switchScale}>
+              <Switch
+                value={gerarPeriodo}
+                onValueChange={aoLigarPeriodo}
+                disabled={!periodoDisponivel}
+              />
+            </View>
+          </View>
+          {periodoDisponivel ? (
+            <Text style={styles.hint}>
+              Liga para este cliente, do mês inicial ao final. Cada mês usa o dia de vencimento do
+              cadastro.
+            </Text>
+          ) : clienteUnicoSelecionado &&
+            normalizeTipoFaturamento(clienteUnicoSelecionado.tipo_faturamento) === 'anual' ? (
+            <Text style={styles.hint}>
+              Período é só para faturamento mensal. Este cliente gera as parcelas anuais.
+            </Text>
+          ) : (
+            <Text style={styles.hint}>
+              Marque um único cliente mensal na lista. Aí este interruptor libera o período.
+            </Text>
+          )}
+          {periodoLigado ? (
+            <>
+              <Text style={styles.label}>De (MM/AAAA)</Text>
+              <TextInput
+                style={styles.input}
+                value={periodoDeStr}
+                onChangeText={(t) => setPeriodoDeStr(mascararMesAno(t))}
+                placeholder="03/2027"
+                placeholderTextColor={colors.gray400}
+                keyboardType="number-pad"
+              />
+              <Text style={styles.label}>Até (MM/AAAA)</Text>
+              <TextInput
+                style={styles.input}
+                value={periodoAteStr}
+                onChangeText={aoMudarPeriodoAte}
+                placeholder="12/2027"
+                placeholderTextColor={colors.gray400}
+                keyboardType="number-pad"
+              />
+              {periodoDeStr.trim() && periodoAteStr.trim() && !mesesDoPeriodo ? (
+                <Text style={styles.warnTxt}>
+                  Use MM/AAAA, do mês inicial ao final, no máximo 24 meses.
+                </Text>
+              ) : null}
+              {mesesDoPeriodo ? (
+                <Text style={styles.mesResumo}>
+                  {mesesDoPeriodo.length}{' '}
+                  {mesesDoPeriodo.length === 1 ? 'mês' : 'meses'}:{' '}
+                  {formatMesAnoBR(mesesDoPeriodo[0].year, mesesDoPeriodo[0].month)} a{' '}
+                  {formatMesAnoBR(
+                    mesesDoPeriodo[mesesDoPeriodo.length - 1].year,
+                    mesesDoPeriodo[mesesDoPeriodo.length - 1].month,
+                  )}
+                </Text>
+              ) : null}
+            </>
+          ) : null}
           {filtrarPorMesReajuste ? (
             <Pressable
               onPress={() => setFiltrarPorMesReajuste(false)}
@@ -1081,7 +1240,9 @@ export default function GerarMensalidadeScreen() {
                   <Text style={styles.val}>{formatBRL(valorExibido)}</Text>
                   {valorTemporario != null ? (
                     <Text style={styles.valorOriginal} numberOfLines={1}>
-                      Só este mês · cadastro {formatBRL(r.valor_mensalidade)}
+                      {periodoLigado && on
+                        ? `Em cada mês do período · cadastro ${formatBRL(r.valor_mensalidade)}`
+                        : `Só este mês · cadastro ${formatBRL(r.valor_mensalidade)}`}
                     </Text>
                   ) : null}
                   {on ? (
@@ -1194,27 +1355,42 @@ export default function GerarMensalidadeScreen() {
 
         <Card style={styles.card} padded={false}>
           <Text style={styles.h}>Dados da mensalidade</Text>
-          <Text style={styles.hint}>
-            Vencimento automático pelo dia cadastrado em cada cliente (ex.: dia 10). Se já houver
-            mensalidade, avança para o mês seguinte no mesmo dia.
-          </Text>
+          {periodoLigado ? (
+            <Text style={styles.hint}>
+              {`Um boleto por mês, no dia de vencimento do cadastro${
+                clienteUnicoSelecionado
+                  ? ` (${labelDiaVencimento(clienteUnicoSelecionado.dia_vencimento)})`
+                  : ''
+              }. Mês que já tem cobrança é pulado.`}
+            </Text>
+          ) : (
+            <Text style={styles.hint}>
+              Vencimento automático pelo dia cadastrado em cada cliente (ex.: dia 10). Se já houver
+              mensalidade, avança para o mês seguinte no mesmo dia.
+            </Text>
+          )}
           {targetIds.length > 1 ? (
             <Text style={styles.autoHint}>
               {targetIds.length} clientes — cada um com o próprio dia de vencimento.
             </Text>
           ) : null}
-          <Text style={styles.label}>Competência (opcional)</Text>
-          <TextInput
-            style={styles.input}
-            value={competencia}
-            onChangeText={setCompetencia}
-            placeholder="Ex.: 05/2026"
-            placeholderTextColor={colors.gray400}
-          />
+          {periodoLigado ? null : (
+            <>
+              <Text style={styles.label}>Competência (opcional)</Text>
+              <TextInput
+                style={styles.input}
+                value={competencia}
+                onChangeText={setCompetencia}
+                placeholder="Ex.: 05/2026"
+                placeholderTextColor={colors.gray400}
+              />
+            </>
+          )}
           <Text style={styles.label}>Próxima geração (obrigatório)</Text>
           <Text style={styles.hint}>
-            Após gerar (1 mensalidade ou as 12 parcelas), o cliente só volta a esta tela no mês
-            informado. Ex.: gerou agora → 07/2027.
+            {periodoLigado
+              ? 'Depois do período, o cliente só volta a esta tela no mês informado. O campo é preenchido com o mês seguinte ao Até.'
+              : 'Após gerar (1 mensalidade ou as 12 parcelas), o cliente só volta a esta tela no mês informado. Ex.: gerou agora → 07/2027.'}
           </Text>
           <TextInput
             style={styles.input}
@@ -1229,7 +1405,9 @@ export default function GerarMensalidadeScreen() {
           ) : null}
           <Pressable onPress={sugerirProximaGeracao} style={styles.linkBtnInline}>
             <Text style={styles.linkTxt}>
-              Sugerir (+1 mês mensal / +12 se só anual na seleção)
+              {periodoLigado
+                ? 'Sugerir (mês seguinte ao Até)'
+                : 'Sugerir (+1 mês mensal / +12 se só anual na seleção)'}
             </Text>
           </Pressable>
         </Card>

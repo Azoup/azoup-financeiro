@@ -1042,10 +1042,12 @@ export async function gerarNotasFiscaisParaMensalidades(
   const erros: string[] = [];
 
   for (const m of mensalidades) {
+    const nome = nomePorCliente.get(m.cliente_id) ?? 'Cliente';
+    const comp = m.competencia?.trim();
+    const quem = comp ? `${nome} (${comp})` : nome;
     if (!emitePorCliente.get(m.cliente_id)) {
       ignoradas += 1;
-      const nome = nomePorCliente.get(m.cliente_id) ?? 'Cliente';
-      erros.push(`${nome}: Cadastro marcado como sem NF. A nota não foi gerada.`);
+      erros.push(`${quem}: Cadastro marcado como sem NF. A nota não foi gerada.`);
       continue;
     }
 
@@ -1060,13 +1062,11 @@ export async function gerarNotasFiscaisParaMensalidades(
         if (result.emailEnviado) emailsEnviados += 1;
       } else {
         rejeitadas += 1;
-        const nome = nomePorCliente.get(m.cliente_id) ?? 'Cliente';
-        if (result.message) erros.push(`${nome}: ${result.message}`);
+        if (result.message) erros.push(`${quem}: ${result.message}`);
       }
     } catch (e) {
       rejeitadas += 1;
-      const nome = nomePorCliente.get(m.cliente_id) ?? 'Cliente';
-      erros.push(`${nome}: ${(e as Error).message}`);
+      erros.push(`${quem}: ${(e as Error).message}`);
     }
   }
 

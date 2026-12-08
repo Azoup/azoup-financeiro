@@ -9,14 +9,14 @@ import type {
   PagamentoMensalidadeGerada,
   RegistrarPagamentoMensalidadeGeradaInput,
 } from '@/types/mensalidadeGerada';
-import { toISODate } from '@/utils/date';
+import { formatMesAnoBR, listarMesesIntervalo, parseISODate, toISODate, type MesAno } from '@/utils/date';
 import { mapClienteJoinEmbed } from '@/utils/clientesDbMapping';
 import {
   montarParcelasAnuais,
   normalizeParcelasAnuais,
   normalizeTipoFaturamento,
 } from '@/utils/faturamentoCliente';
-import { calcProximoVencimentoIso } from '@/utils/mensalidadeVencimento';
+import { calcProximoVencimentoIso, clampDiaNoMes, normalizeDiaVencimento } from '@/utils/mensalidadeVencimento';
 import { reaisParaCentavos } from '@/utils/vendasParcelas';
 
 function cents(n: number) {
@@ -45,6 +45,23 @@ type MensalidadeInsertRow = {
 
 function descontoCent(m: Pick<MensalidadeGerada, 'desconto'>) {
   return cents(m.desconto ?? 0);
+}
+
+function diaVencimentoDoCadastro(cli: {
+  dia_vencimento: number | null;
+  data_inicio: string | null;
+} | null): number | null {
+  const doCampo = normalizeDiaVencimento(cli?.dia_vencimento);
+  if (doCampo != null) return doCampo;
+  const inicio = (cli?.data_inicio ?? '').trim();
+  if (!inicio) return null;
+  const parsed = parseISODate(inicio);
+  return parsed ? parsed.getDate() : null;
+}
+
+function vencimentoIsoNoMes(year: number, month: number, dia: number): string {
+  const day = clampDiaNoMes(year, month - 1, dia);
+  return toISODate(new Date(year, month - 1, day));
 }
 
 /** Saldo em aberto considerando desconto já concedido. */
@@ -347,6 +364,11 @@ export async function criarMensalidadesGeradasLote(params: {
    * Aplicado só aos clientes que tiveram ao menos uma mensalidade criada neste lote.
    */
   proximaGeracaoMes?: string | null;
+  /**
+   * Um cliente mensal: uma cobrança por mês civil, no dia de vencimento do cadastro.
+   * Competência de cada linha é o próprio mês. Não usa o carnê anual.
+   */
+  periodo?: { de: MesAno; ate: MesAno } | null;
 }): Promise<{
   criados: number;
   ignorados: number;
@@ -425,15 +447,27 @@ export async function criarMensalidadesGeradasLote(params: {
     return false;
   };
 
-  const marcarComoExistente = (clienteId: string, dataVenc: string) => {
+  const marcarComoExistente = (clienteId: string, dataVenc: string, competenciaMes?: string | null) => {
     let bucket = existentesAbertos.get(clienteId);
     if (!bucket) {
       bucket = { vencimentos: new Set(), competencias: new Set() };
       existentesAbertos.set(clienteId, bucket);
     }
     bucket.vencimentos.add(dataVenc.slice(0, 10));
-    if (comp) bucket.competencias.add(comp);
+    const c = (competenciaMes ?? comp)?.trim();
+    if (c) bucket.competencias.add(c);
   };
+
+  let mesesPeriodo: MesAno[] | null = null;
+  if (params.periodo) {
+    if (params.clienteIds.length !== 1) {
+      throw new Error('O período vale para um cliente por vez.');
+    }
+    mesesPeriodo = listarMesesIntervalo(params.periodo.de, params.periodo.ate);
+    if (!mesesPeriodo) {
+      throw new Error('Informe um período de até 24 meses, do mês inicial ao final.');
+    }
+  }
 
   for (const clienteId of params.clienteIds) {
     const { data: c, error: e0 } = await supabase
@@ -499,6 +533,56 @@ export async function criarMensalidadesGeradasLote(params: {
 
     const tipo = normalizeTipoFaturamento(cli?.tipo_faturamento);
     const parcelas = normalizeParcelasAnuais(cli?.parcelas_anuais) ?? 12;
+
+    if (mesesPeriodo) {
+      if (tipo === 'anual') {
+        falhas.push({
+          cliente: nomeDe(clienteId),
+          tipo: 'mensalidade',
+          erro: 'Período vale só para faturamento mensal. Este cliente está anual.',
+        });
+        continue;
+      }
+      const dia = diaVencimentoDoCadastro(cli);
+      if (dia == null) {
+        semVencimento += 1;
+        falhas.push({
+          cliente: nomeDe(clienteId),
+          tipo: 'mensalidade',
+          erro: 'Sem dia de vencimento no cadastro.',
+        });
+        continue;
+      }
+      for (const mes of mesesPeriodo) {
+        const compMes = formatMesAnoBR(mes.year, mes.month);
+        const dataVenc = vencimentoIsoNoMes(mes.year, mes.month, dia);
+        const bucket = existentesAbertos.get(clienteId);
+        const vencOcupado = bucket?.vencimentos.has(dataVenc) ?? false;
+        const compOcupada = bucket?.competencias.has(compMes) ?? false;
+        if (vencOcupado || compOcupada) {
+          duplicados += 1;
+          falhas.push({
+            cliente: nomeDe(clienteId),
+            tipo: 'mensalidade',
+            erro: vencOcupado
+              ? `Este cliente já tem boleto neste dia (${textoDiaBoleto(dataVenc)}).`
+              : `Já existe cobrança na competência ${compMes}.`,
+          });
+          continue;
+        }
+        rows.push({
+          user_id: params.userId,
+          cliente_id: clienteId,
+          valor: valorMensal,
+          valor_pago: 0,
+          data_vencimento: dataVenc,
+          competencia: compMes,
+          status: 'pendente',
+        });
+        marcarComoExistente(clienteId, dataVenc, compMes);
+      }
+      continue;
+    }
 
     if (tipo === 'anual' && !params.dataVencimentoOverride) {
       const plano = montarParcelasAnuais({

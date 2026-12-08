@@ -73,6 +73,34 @@ export function addMonthsMesAno(
   return { year: d.getFullYear(), month: d.getMonth() + 1 };
 }
 
+export type MesAno = { year: number; month: number };
+
+/** Máximo de meses civis numa geração de mensalidade por período. */
+export const MAX_MESES_PERIODO_MENSALIDADE = 24;
+
+/**
+ * Meses civis de `de` até `ate`, inclusive.
+ * `null` se o intervalo estiver invertido ou passar de `maxMeses`.
+ */
+export function listarMesesIntervalo(
+  de: MesAno,
+  ate: MesAno,
+  maxMeses: number = MAX_MESES_PERIODO_MENSALIDADE,
+): MesAno[] | null {
+  if (de.month < 1 || de.month > 12 || ate.month < 1 || ate.month > 12) return null;
+  const inicio = de.year * 12 + (de.month - 1);
+  const fim = ate.year * 12 + (ate.month - 1);
+  if (fim < inicio) return null;
+  const quantidade = fim - inicio + 1;
+  if (quantidade > maxMeses) return null;
+  const meses: MesAno[] = [];
+  for (let i = 0; i < quantidade; i += 1) {
+    const absoluto = inicio + i;
+    meses.push({ year: Math.floor(absoluto / 12), month: (absoluto % 12) + 1 });
+  }
+  return meses;
+}
+
 export function mesAnoFromISO(iso: string | null | undefined): { year: number; month: number } | null {
   if (!iso) return null;
   const [y, m] = String(iso).slice(0, 10).split('-').map(Number);
