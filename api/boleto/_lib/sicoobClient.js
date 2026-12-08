@@ -1,3 +1,4 @@
+const dns = require('dns');
 const fs = require('fs');
 const https = require('https');
 const os = require('os');
@@ -52,6 +53,15 @@ function cleanupCert(certPath) {
   }
 }
 
+/** O portal do Sicoob lista IPv4. Sem isso o Node pode sair em IPv6 e o gateway responde 403. */
+function lookupIpv4(hostname, options, callback) {
+  if (typeof options === 'function') {
+    callback = options;
+    options = {};
+  }
+  dns.lookup(hostname, { ...options, family: 4 }, callback);
+}
+
 function httpsRequest(url, { method = 'GET', headers = {}, body, agent }) {
   return new Promise((resolve, reject) => {
     const parsed = new URL(url);
@@ -63,6 +73,8 @@ function httpsRequest(url, { method = 'GET', headers = {}, body, agent }) {
         path: `${parsed.pathname}${parsed.search}`,
         method,
         headers,
+        family: 4,
+        lookup: lookupIpv4,
         agent,
       },
       (res) => {
@@ -91,6 +103,7 @@ function createMtlsAgent(certPath, passphrase) {
     pfx: fs.readFileSync(certPath),
     passphrase,
     rejectUnauthorized: true,
+    lookup: lookupIpv4,
   });
 }
 
@@ -578,13 +591,42 @@ async function listarBoletosPagadorSicoobApi({
 }
 
 function erroRespostaSicoob(res, fallback) {
+  const more =
+    typeof res.json?.moreInformation === 'string' ? res.json.moreInformation.trim() : '';
   const msg =
     res.json?.mensagens?.map((m) => m.mensagem).join(' · ') ??
     res.json?.message ??
+    (more || null) ??
     (typeof res.raw === 'string' && res.raw.trim() ? res.raw.trim().slice(0, 400) : null) ??
     fallback;
   const err = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
   err.status = res.status;
+  return err;
+}
+
+let ipSaidaCache = '';
+
+function ipPublicoSaida() {
+  if (ipSaidaCache) return Promise.resolve(ipSaidaCache);
+  return httpsRequest('https://api.ipify.org?format=json', {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+  })
+    .then((res) => {
+      const ip = String(res.json?.ip ?? '').trim();
+      if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) ipSaidaCache = ip;
+      return ipSaidaCache;
+    })
+    .catch(() => '');
+}
+
+async function erroRespostaSicoobAsync(res, fallback) {
+  const err = erroRespostaSicoob(res, fallback);
+  if (!/IPs autorizados/i.test(err.message)) return err;
+  const ip = await ipPublicoSaida();
+  err.message = ip
+    ? `O Sicoob bloqueou o IP do servidor (${ip}). Inclua esse IPv4 na lista de IPs autorizados do aplicativo, no Portal Developers.`
+    : 'O Sicoob bloqueou o IP do servidor. Inclua o IPv4 de saída na lista de IPs autorizados do aplicativo, no Portal Developers.';
   return err;
 }
 
@@ -611,7 +653,7 @@ async function solicitarMovimentacaoSicoobApi({ config, certPath, senha, tipoMov
     agent,
   });
   if (res.status < 200 || res.status >= 300) {
-    throw erroRespostaSicoob(res, `Solicitação de liquidação falhou (${res.status}).`);
+    throw await erroRespostaSicoobAsync(res, `Solicitação de liquidação falhou (${res.status}).`);
   }
   const codigo = Number(res.json?.resultado?.codigoSolicitacao);
   if (!Number.isFinite(codigo) || codigo <= 0) {
@@ -638,7 +680,7 @@ async function consultarSolicitacaoMovimentacaoSicoobApi({ config, certPath, sen
   });
   if (res.status === 204) return { pronto: false, idArquivos: [] };
   if (res.status < 200 || res.status >= 300) {
-    throw erroRespostaSicoob(res, `Consulta da liquidação falhou (${res.status}).`);
+    throw await erroRespostaSicoobAsync(res, `Consulta da liquidação falhou (${res.status}).`);
   }
   const ids = res.json?.resultado?.idArquivos;
   return { pronto: true, idArquivos: Array.isArray(ids) ? ids.map((id) => Number(id)).filter((id) => id > 0) : [] };
@@ -665,7 +707,7 @@ async function baixarArquivoMovimentacaoSicoobApi({ config, certPath, senha, cod
     },
   );
   if (res.status < 200 || res.status >= 300) {
-    throw erroRespostaSicoob(res, `Download da liquidação falhou (${res.status}).`);
+    throw await erroRespostaSicoobAsync(res, `Download da liquidação falhou (${res.status}).`);
   }
   const arquivo = res.json?.resultado?.arquivo;
   if (!arquivo) throw new Error('Sicoob não devolveu o arquivo de liquidação.');
