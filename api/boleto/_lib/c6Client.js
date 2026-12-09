@@ -466,6 +466,57 @@ async function emitirBoletoC6Api({ config, certPath, keyPath, payload }) {
   return extractC6BoletoResponse(res.json);
 }
 
+function externalIdDoBoleto(boleto) {
+  const salvo = String(boleto?.c6_external_id || '').trim();
+  if (salvo) return salvo;
+  return String(boleto?.id || '')
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .slice(-10);
+}
+
+function listaBankSlipsC6(json) {
+  if (Array.isArray(json)) return json;
+  if (Array.isArray(json?.content)) return json.content;
+  if (Array.isArray(json?.items)) return json.items;
+  if (Array.isArray(json?.data)) return json.data;
+  if (Array.isArray(json?.bank_slips)) return json.bank_slips;
+  if (json && typeof json === 'object' && (json.id || json.external_reference_id)) return [json];
+  return [];
+}
+
+/** Acha o boleto pelo external_reference_id quando o id do C6 não foi gravado. */
+async function consultarBoletoC6PorExternalId({ config, certPath, keyPath, externalId }) {
+  const ref = String(externalId || '').trim();
+  if (!ref) return null;
+  const token = await getC6AccessToken({ config, certPath, keyPath });
+  const agent = createMtlsAgent(certPath, keyPath);
+  const res = await httpsRequest(
+    `${apiBaseUrl(config.ambiente)}/v1/bank_slips?external_reference_id=${encodeURIComponent(ref)}`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'partner-software-name': 'SistemaJessica',
+        'partner-software-version': '1.0.0',
+      },
+      agent,
+    },
+  );
+  if (res.status < 200 || res.status >= 300) return null;
+  const item = listaBankSlipsC6(res.json).find(
+    (row) => String(row?.external_reference_id || row?.externalReferenceId || '') === ref,
+  );
+  if (!item) return null;
+  const id = String(item.id || item.bank_slip_id || '').trim();
+  return {
+    id: id || null,
+    liquidado: isC6BoletoLiquidado(item),
+    resultado: item,
+    dataPagamento: extractC6DataPagamento(item),
+    valorPago: extractC6ValorPago(item, null),
+  };
+}
+
 async function consultarBoletoC6Api({ config, certPath, keyPath, c6BoletoId }) {
   if (!c6BoletoId) throw new Error('Boleto sem ID C6 para consulta.');
   const token = await getC6AccessToken({ config, certPath, keyPath });
@@ -802,7 +853,9 @@ module.exports = {
   cancelarBoletoC6Api,
   cleanupTemp,
   consultarBoletoC6Api,
+  consultarBoletoC6PorExternalId,
   consultarPixC6Api,
+  externalIdDoBoleto,
   createMtlsAgent,
   criarPixCobC6Api,
   criarPixCobvC6Api,

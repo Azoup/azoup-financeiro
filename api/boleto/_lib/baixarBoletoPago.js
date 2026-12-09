@@ -13,7 +13,9 @@ const { loadSicoobCredentials } = require('./sicoobCredentials');
 const {
   cleanupTemp,
   consultarBoletoC6Api,
+  consultarBoletoC6PorExternalId,
   consultarPixC6Api,
+  externalIdDoBoleto,
   extractC6DataPagamento,
   extractC6ValorPago,
   isC6BoletoLiquidado,
@@ -655,6 +657,35 @@ async function consultarEBaixarBoletoSicoob(admin, userId, boleto, origem = 'POL
   }
 }
 
+function idC6Util(valor) {
+  const id = String(valor || '').trim();
+  return id.length >= 16 ? id : '';
+}
+
+async function idC6DoHistorico(admin, boletoId) {
+  const { data, error } = await admin
+    .from('historico_boleto_sicoob')
+    .select('payload_resposta')
+    .eq('boleto_id', boletoId)
+    .not('payload_resposta', 'is', null)
+    .order('criado_em', { ascending: false })
+    .limit(8);
+  if (error) return '';
+  for (const row of data ?? []) {
+    const id = idC6Util(referenciasC6(row.payload_resposta).id);
+    if (id) return id;
+  }
+  return '';
+}
+
+async function gravarIdC6(admin, boleto, c6Id, externalId) {
+  const patch = {};
+  if (c6Id && c6Id !== boleto.c6_boleto_id) patch.c6_boleto_id = c6Id;
+  if (externalId && externalId !== boleto.c6_external_id) patch.c6_external_id = externalId;
+  if (!Object.keys(patch).length) return;
+  await admin.from('boletos_parcela_venda').update(patch).eq('id', boleto.id);
+}
+
 async function consultarEBaixarBoletoC6(admin, userId, boleto, origem = 'POLLING_C6') {
   const creds = await loadC6CredentialsForBoleto(admin, boleto);
   if (!creds) return { baixado: false, motivo: 'c6_inativo', boletoId: boleto.id };
@@ -690,20 +721,42 @@ async function consultarEBaixarBoletoC6(admin, userId, boleto, origem = 'POLLING
       }
     }
 
-    if (!boleto.c6_boleto_id) {
-      return {
-        baixado: false,
-        motivo: 'sem_id_c6',
-        boletoId: boleto.id,
-        erro: 'Boleto C6 sem identificador para consultar o pagamento.',
-      };
+    let c6Id = idC6Util(boleto.c6_boleto_id);
+    const externalId = externalIdDoBoleto(boleto);
+    if (!c6Id) c6Id = await idC6DoHistorico(admin, boleto.id);
+    if (!c6Id && externalId) {
+      const achado = await consultarBoletoC6PorExternalId({
+        config: creds.config,
+        certPath: creds.certPath,
+        keyPath: creds.keyPath,
+        externalId,
+      });
+      if (achado?.id) c6Id = idC6Util(achado.id);
+      if (achado?.liquidado && c6Id) {
+        await gravarIdC6(admin, boleto, c6Id, externalId);
+        return aplicarBaixaBoleto(admin, userId, boleto, {
+          dataPagamento: achado.dataPagamento,
+          valorPago: achado.valorPago ?? boleto.valor_documento,
+          origem,
+          payload: achado.resultado,
+        });
+      }
+    }
+    if (c6Id) await gravarIdC6(admin, boleto, c6Id, externalId);
+
+    if (!c6Id) {
+      await admin
+        .from('boletos_parcela_venda')
+        .update({ ultima_consulta_sicoob: new Date().toISOString() })
+        .eq('id', boleto.id);
+      return { baixado: false, motivo: 'sem_id_c6', boletoId: boleto.id };
     }
 
     const consulta = await consultarBoletoC6Api({
       config: creds.config,
       certPath: creds.certPath,
       keyPath: creds.keyPath,
-      c6BoletoId: boleto.c6_boleto_id,
+      c6BoletoId: c6Id,
     });
 
     await admin
@@ -1160,6 +1213,34 @@ async function baixarLiquidacoesSicoob(admin, userId, rodada, janelas, deadline)
   return { baixados, resultados, ipBloqueado };
 }
 
+async function listarC6RegistradoSemId(admin, userId, limit) {
+  const base = () =>
+    admin
+      .from('boletos_parcela_venda')
+      .select('id')
+      .eq('user_id', userId)
+      .eq('tipo_emissao', 'c6')
+      .eq('status_registro', 'registrado')
+      .order('ultima_consulta_sicoob', { ascending: true, nullsFirst: true })
+      .limit(limit);
+
+  const [{ data: nulos, error: erroNulos }, { data: vazios, error: erroVazios }] = await Promise.all([
+    base().is('c6_boleto_id', null),
+    base().eq('c6_boleto_id', ''),
+  ]);
+  if (erroNulos) throw new Error(erroNulos.message);
+  if (erroVazios) throw new Error(erroVazios.message);
+  const vistos = new Set();
+  const rows = [];
+  for (const row of [...(nulos ?? []), ...(vazios ?? [])]) {
+    if (vistos.has(row.id)) continue;
+    vistos.add(row.id);
+    rows.push(row);
+    if (rows.length >= limit) break;
+  }
+  return rows;
+}
+
 async function listarBoletosParaConsulta(admin, userId, limit, tipo) {
   const hoje = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
   const base = () => {
@@ -1168,7 +1249,8 @@ async function listarBoletosParaConsulta(admin, userId, limit, tipo) {
       query = query
         .eq('tipo_emissao', 'c6')
         .in('status_registro', ['registrado', 'pendente'])
-        .or('c6_boleto_id.not.is.null,pix_txid.not.is.null');
+        .not('c6_boleto_id', 'is', null)
+        .neq('c6_boleto_id', '');
     } else if (tipo) {
       query = query.eq('tipo_emissao', tipo).eq('status_registro', 'registrado');
     } else {
@@ -1357,8 +1439,18 @@ async function sincronizarBoletosPendentesUsuario(admin, userId, limit = 8, opts
   }
 
   // C6 primeiro: a leitura do Sicoob não pode consumir o tempo e deixar o C6 sem baixa.
-  const filaC6 = await listarBoletosParaConsulta(admin, userId, limit, 'c6');
-  const consultadosC6 = await consultarFila(admin, userId, filaC6, 'POLLING_C6', deadline);
+  // Quem já tem id do banco vem na frente. Sem id fica no fim, para não travar a fila.
+  const [filaC6, filaC6SemId] = await Promise.all([
+    listarBoletosParaConsulta(admin, userId, limit, 'c6'),
+    listarC6RegistradoSemId(admin, userId, 4),
+  ]);
+  const consultadosC6 = await consultarFila(
+    admin,
+    userId,
+    [...filaC6, ...filaC6SemId],
+    'POLLING_C6',
+    deadline,
+  );
   resultados.push(...consultadosC6);
 
   const paginasHistorico = janelas > 1 ? 8 : 1;
@@ -1421,7 +1513,7 @@ async function sincronizarBoletosPendentesUsuario(admin, userId, limit = 8, opts
     baixados,
     temMais:
       rodada + 1 < 20 ||
-      consultadosC6.length < filaC6.length ||
+      consultadosC6.length < filaC6.length + filaC6SemId.length ||
       consultadosSicoob.length < filaSicoob.length ||
       filaC6.length === limit ||
       filaSicoob.length === limit ||
