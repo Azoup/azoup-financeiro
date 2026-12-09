@@ -1587,7 +1587,9 @@ function aplicarFiltrosBoleto(
   let query = q.eq('user_id', userId);
   if (lado) query = query.eq('origem', lado);
   else if (opts.origem && opts.origem !== 'todos') query = query.eq('origem', opts.origem);
-  if (opts.emitenteId) query = query.eq('emitente_id', opts.emitenteId);
+  if (opts.emitenteId) {
+    query = query.or(`emitente_id.eq.${opts.emitenteId},emitente_id.is.null`);
+  }
   if (opts.banco === 'sicoob' || opts.banco === 'c6') query = query.eq('tipo_emissao', opts.banco);
   else if (opts.banco === 'sem_banco') query = query.eq('tipo_emissao', 'informativo');
   if (opts.statusRegistro) query = query.eq('status_registro', opts.statusRegistro);
@@ -1675,7 +1677,7 @@ async function listarChavesPagas(
       ? `id, pagador_nome, data_vencimento, data_liquidacao_sicoob, valor_documento, parcelas_venda!inner(status, valor_pago, desconto, juros)${
           segmento ? ', vendas!inner(clientes!inner(segmento_cliente_codigo))' : ''
         }`
-      : `id, pagador_nome, data_vencimento, data_liquidacao_sicoob, valor_documento, mensalidades!inner(status, valor_pago, desconto, juros, data_pagamento${
+      : `id, pagador_nome, data_vencimento, data_liquidacao_sicoob, valor_documento, mensalidades!inner(status, valor_pago, desconto, juros${
           segmento ? ', clientes!inner(segmento_cliente_codigo)' : ''
         })`;
 
@@ -1918,7 +1920,12 @@ export async function fetchContasReceberPagina(
 ): Promise<ContasReceberPagina> {
   const page = Math.max(1, opts.page ?? 1);
   const pageSize = PAGINA_CONTAS_RECEBER;
-  const totalRecebido = await somarRecebido(userId, opts);
+  let totalRecebido = 0;
+  try {
+    totalRecebido = await somarRecebido(userId, opts);
+  } catch (e) {
+    console.warn('[contas-receber] total recebido:', (e as Error).message);
+  }
 
   const from = (page - 1) * pageSize;
   const to = from + pageSize - 1;
