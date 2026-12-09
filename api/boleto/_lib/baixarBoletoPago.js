@@ -19,9 +19,10 @@ const {
   extractC6DataPagamento,
   extractC6ValorPago,
   isC6BoletoLiquidado,
+  listarBoletosC6Api,
   referenciasC6,
 } = require('./c6Client');
-const { loadC6CredentialsForBoleto } = require('./c6Credentials');
+const { loadC6Credentials, loadC6CredentialsForBoleto } = require('./c6Credentials');
 
 function reaisParaCentavos(n) {
   return Math.round(Number(n) * 100);
@@ -912,6 +913,9 @@ async function baixarPorWebhookPayloadC6(admin, payload) {
     if (error) throw new Error(error.message);
     boleto = data?.[0] ?? null;
   }
+  if (!boleto && externalId) {
+    boleto = await buscarBoletoC6PelaReferencia(admin, externalId);
+  }
   if (!boleto) {
     return { baixado: false, motivo: 'boleto_nao_encontrado' };
   }
@@ -1423,6 +1427,164 @@ async function reconsultarJurosDePagos(admin, userId, boletos, origem, deadline)
   return resultados;
 }
 
+function chaveNumeroC6(valor) {
+  const digitos = String(valor ?? '').replace(/\D/g, '');
+  if (!digitos || /^0+$/.test(digitos)) return '';
+  return digitos;
+}
+
+async function listarBoletosC6Abertos(admin, userId) {
+  const rows = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await admin
+      .from('boletos_parcela_venda')
+      .select('*')
+      .eq('user_id', userId)
+      .eq('tipo_emissao', 'c6')
+      .in('status_registro', ['registrado', 'pendente'])
+      .order('id', { ascending: true })
+      .range(from, from + 999);
+    if (error) throw new Error(error.message);
+    rows.push(...(data ?? []));
+    if (!data || data.length < 1000) break;
+  }
+  return rows;
+}
+
+function indexarBoletosC6(boletos) {
+  const porId = new Map();
+  const porExt = new Map();
+  const porNosso = new Map();
+  const porBarra = new Map();
+  for (const boleto of boletos) {
+    const id = String(boleto.c6_boleto_id || '').trim();
+    if (id) porId.set(id, boleto);
+    const ext = externalIdDoBoleto(boleto);
+    if (ext) porExt.set(ext, boleto);
+    const nosso = chaveNumeroC6(boleto.nosso_numero_banco);
+    if (nosso) porNosso.set(nosso, boleto);
+    const barra = chaveNumeroC6(boleto.codigo_barras);
+    if (barra.length >= 44) porBarra.set(barra, boleto);
+    const linha = chaveNumeroC6(boleto.linha_digitavel);
+    if (linha.length >= 47) porBarra.set(linha, boleto);
+  }
+  return { porId, porExt, porNosso, porBarra };
+}
+
+function acharBoletoNaListaC6(mapas, slip) {
+  if (!slip || typeof slip !== 'object') return null;
+  const id = String(slip.id || slip.bank_slip_id || '').trim();
+  if (id && mapas.porId.get(id)) return mapas.porId.get(id);
+  const ext = String(slip.external_reference_id || slip.externalReferenceId || '').trim();
+  if (ext && mapas.porExt.get(ext)) return mapas.porExt.get(ext);
+  const nosso = chaveNumeroC6(slip.our_number ?? slip.ourNumber);
+  if (nosso && mapas.porNosso.get(nosso)) return mapas.porNosso.get(nosso);
+  const barra = chaveNumeroC6(slip.bar_code || slip.barcode);
+  if (barra.length >= 44 && mapas.porBarra.get(barra)) return mapas.porBarra.get(barra);
+  const linha = chaveNumeroC6(slip.digitable_line || slip.digitableLine);
+  if (linha.length >= 47 && mapas.porBarra.get(linha)) return mapas.porBarra.get(linha);
+  return null;
+}
+
+async function buscarBoletoC6PelaReferencia(admin, externalId) {
+  const ref = String(externalId || '').trim();
+  if (!ref) return null;
+  const rows = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await admin
+      .from('boletos_parcela_venda')
+      .select('*')
+      .eq('tipo_emissao', 'c6')
+      .in('status_registro', ['registrado', 'pendente'])
+      .order('id', { ascending: true })
+      .range(from, from + 999);
+    if (error) throw new Error(error.message);
+    rows.push(...(data ?? []));
+    if (!data || data.length < 1000) break;
+    if (rows.length >= 5000) break;
+  }
+  return rows.find((boleto) => externalIdDoBoleto(boleto) === ref) ?? null;
+}
+
+async function baixarPagosListadosC6(admin, userId, pagina, deadline) {
+  const resultados = [];
+  if (Date.now() > deadline) return { resultados, esgotado: false };
+  const { data: cfgs, error } = await admin.from('config_c6').select('emitente_id, ativo').eq('user_id', userId);
+  if (error) throw new Error(error.message);
+  const emitentes = [...new Set((cfgs ?? []).filter((cfg) => cfg.ativo !== false).map((cfg) => cfg.emitente_id || null))];
+  if (!emitentes.length) emitentes.push(null);
+
+  const abertos = await listarBoletosC6Abertos(admin, userId);
+  if (!abertos.length) return { resultados, esgotado: true };
+  const mapas = indexarBoletosC6(abertos);
+  let esgotado = true;
+
+  for (const emitenteId of emitentes) {
+    if (Date.now() > deadline) break;
+    let creds = null;
+    try {
+      creds = await loadC6Credentials(admin, userId, emitenteId);
+      let lista = await listarBoletosC6Api({
+        config: creds.config,
+        certPath: creds.certPath,
+        keyPath: creds.keyPath,
+        status: 'PAID',
+        page: pagina + 1,
+        size: 100,
+      });
+      if (pagina === 0 && lista.suportado && !(lista.itens ?? []).length && !(lista.recebidos > 0)) {
+        const paginaZero = await listarBoletosC6Api({
+          config: creds.config,
+          certPath: creds.certPath,
+          keyPath: creds.keyPath,
+          status: 'PAID',
+          page: 0,
+          size: 100,
+        });
+        if ((paginaZero.itens ?? []).length || paginaZero.recebidos > 0) lista = paginaZero;
+      }
+      if (!lista.suportado) continue;
+      if ((lista.recebidos ?? lista.itens?.length ?? 0) >= 100) esgotado = false;
+      for (const slip of lista.itens ?? []) {
+        if (Date.now() > deadline) break;
+        if (!isC6BoletoLiquidado(slip) && !statusParecePagoC6(slip)) continue;
+        const boleto = acharBoletoNaListaC6(mapas, slip);
+        if (!boleto) continue;
+        const id = String(slip.id || slip.bank_slip_id || '').trim();
+        const ext = String(slip.external_reference_id || slip.externalReferenceId || '').trim();
+        await gravarIdC6(admin, boleto, idC6Util(id) || id, ext || externalIdDoBoleto(boleto));
+        const baixa = await aplicarBaixaBoleto(admin, userId, boleto, {
+          dataPagamento: extractC6DataPagamento(slip),
+          valorPago: extractC6ValorPago(slip, boleto.valor_documento),
+          origem: 'LISTA_PAGA_C6',
+          payload: slip,
+        });
+        resultados.push({ boletoId: boleto.id, origem: 'LISTA_PAGA_C6', ...baixa });
+        mapas.porId.delete(String(boleto.c6_boleto_id || '').trim());
+        mapas.porExt.delete(externalIdDoBoleto(boleto));
+      }
+    } catch (e) {
+      if (e.status === 400) {
+        esgotado = true;
+        continue;
+      }
+      resultados.push({ boletoId: null, origem: 'LISTA_PAGA_C6', baixado: false, erro: e.message });
+    } finally {
+      if (creds && !creds.bundled) {
+        cleanupTemp(creds.certPath);
+        cleanupTemp(creds.keyPath);
+      }
+    }
+  }
+
+  return { resultados, esgotado };
+}
+
+function statusParecePagoC6(slip) {
+  const status = String(slip?.status ?? slip?.bank_slip_status ?? slip?.transaction_status ?? '').toLowerCase();
+  return status.includes('paid') || status.includes('pago') || status.includes('liquid');
+}
+
 async function sincronizarBoletosPendentesUsuario(admin, userId, limit = 8, opts = {}) {
   const rodada = Number(opts.rodada) || 0;
   const janelas = Math.max(1, Number(opts.janelas) || 1);
@@ -1435,6 +1597,23 @@ async function sincronizarBoletosPendentesUsuario(admin, userId, limit = 8, opts
       await reconciliarTitulosPagosPeloBanco(admin, userId);
     } catch (e) {
       resultados.push({ boletoId: null, origem: 'reconciliar', baixado: false, erro: e.message });
+    }
+  }
+
+  // C6 primeiro: a lista de pagos do banco baixa todos de uma vez.
+  // A consulta individual fica como reserva, e quem não tem id não trava a fila.
+  const paginasPagas = janelas > 1 ? 3 : 1;
+  let listaPagaEsgotada = false;
+  for (let pagina = 0; pagina < paginasPagas; pagina += 1) {
+    if (Date.now() > deadline) break;
+    try {
+      const pagos = await baixarPagosListadosC6(admin, userId, rodada * paginasPagas + pagina, deadline);
+      resultados.push(...pagos.resultados);
+      listaPagaEsgotada = pagos.esgotado;
+      if (listaPagaEsgotada) break;
+    } catch (e) {
+      resultados.push({ boletoId: null, origem: 'LISTA_PAGA_C6', baixado: false, erro: e.message });
+      break;
     }
   }
 
@@ -1513,6 +1692,7 @@ async function sincronizarBoletosPendentesUsuario(admin, userId, limit = 8, opts
     baixados,
     temMais:
       rodada + 1 < 20 ||
+      !listaPagaEsgotada ||
       consultadosC6.length < filaC6.length + filaC6SemId.length ||
       consultadosSicoob.length < filaSicoob.length ||
       filaC6.length === limit ||

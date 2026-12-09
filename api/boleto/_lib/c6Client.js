@@ -71,6 +71,10 @@ function httpsRequest(url, { method = 'GET', headers = {}, body, agent, response
         });
       },
     );
+    const timeoutMs = responseType === 'buffer' ? 40000 : 20000;
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error('Tempo esgotado ao falar com o C6.'));
+    });
     req.on('error', reject);
     if (body) req.write(body);
     req.end();
@@ -332,18 +336,31 @@ function objetoC6(value) {
 }
 
 function statusPagoC6(status) {
-  const s = String(status ?? '').toLowerCase();
-  if (!s || s.includes('cancel')) return false;
-  return (
-    s.includes('paid') ||
-    s.includes('pago') ||
-    s.includes('liquid') ||
-    s.includes('settled') ||
-    s.includes('receb') ||
-    s.includes('credit') ||
-    s === 'done' ||
-    s.replace(/[\s_-]/g, '').includes('waitingconfirmation')
-  );
+  const s = String(status ?? '').toLowerCase().trim();
+  if (!s || s.includes('cancel') || s.includes('unpaid') || s.includes('notpaid') || s.includes('not_paid')) {
+    return false;
+  }
+  const compact = s.replace(/[\s_-]/g, '');
+  if (
+    compact === 'paid' ||
+    compact === 'pago' ||
+    compact === 'liquidado' ||
+    compact === 'liquidada' ||
+    compact === 'settled' ||
+    compact === 'done' ||
+    compact === 'compensated' ||
+    compact === 'compensado' ||
+    compact === 'received' ||
+    compact === 'recebido' ||
+    compact === 'finished' ||
+    compact === 'completed' ||
+    compact === 'quitado' ||
+    compact === 'success' ||
+    compact === 'waitingconfirmation'
+  ) {
+    return true;
+  }
+  return compact.includes('paid') || compact.includes('pago') || compact.includes('liquid') || compact.includes('settled') || compact.includes('receb');
 }
 
 /** O aviso de pago do C6 traz o boleto dentro de `information`, às vezes como JSON em string. */
@@ -361,10 +378,16 @@ function unwrapC6Fonte(resultado) {
     info?.status,
     info?.situation,
     info?.payment_status,
+    info?.bank_slip_status,
+    info?.transaction_status,
     aninhado.status,
     aninhado.situation,
+    aninhado.bank_slip_status,
+    aninhado.transaction_status,
     resultado.status,
     resultado.payment_status,
+    resultado.bank_slip_status,
+    resultado.transaction_status,
   ];
   const pago = candidatos.find((status) => statusPagoC6(status));
   if (pago) merged.status = pago;
@@ -382,10 +405,24 @@ function encargosExplicitosC6(fonte) {
 function isC6BoletoLiquidado(resultado) {
   const fonte = unwrapC6Fonte(resultado);
   const status = String(
-    fonte.status ?? fonte.situation ?? fonte.state ?? fonte.payment_status ?? '',
+    fonte.status ??
+      fonte.situation ??
+      fonte.state ??
+      fonte.payment_status ??
+      fonte.bank_slip_status ??
+      fonte.transaction_status ??
+      '',
   ).toLowerCase();
-  if (status.includes('cancel')) return false;
-  if (statusPagoC6(status)) return true;
+  if (status.includes('cancel') || status.includes('unpaid')) return false;
+  if (
+    statusPagoC6(fonte.status) ||
+    statusPagoC6(fonte.situation) ||
+    statusPagoC6(fonte.payment_status) ||
+    statusPagoC6(fonte.bank_slip_status) ||
+    statusPagoC6(fonte.transaction_status)
+  ) {
+    return true;
+  }
   const pago = Number(fonte.amount_paid ?? fonte.paid_amount ?? fonte.payment?.amount ?? 0);
   if (Number.isFinite(pago) && pago > 0) return true;
   if (fonte.payment_date || fonte.paid_at || fonte.settlement_date) return true;
@@ -480,6 +517,7 @@ function listaBankSlipsC6(json) {
   if (Array.isArray(json?.items)) return json.items;
   if (Array.isArray(json?.data)) return json.data;
   if (Array.isArray(json?.bank_slips)) return json.bank_slips;
+  if (Array.isArray(json?.results)) return json.results;
   if (json && typeof json === 'object' && (json.id || json.external_reference_id)) return [json];
   return [];
 }
@@ -517,6 +555,55 @@ async function consultarBoletoC6PorExternalId({ config, certPath, keyPath, exter
   };
 }
 
+/** Lista boletos no C6. status=PAID devolve os já pagos, para a baixa não depender de um GET por vez. */
+async function listarBoletosC6Api({ config, certPath, keyPath, status = 'PAID', page = 1, size = 100 }) {
+  const token = await getC6AccessToken({ config, certPath, keyPath });
+  const agent = createMtlsAgent(certPath, keyPath);
+  const qs = new URLSearchParams({
+    status: String(status),
+    page: String(page),
+    size: String(size),
+  });
+  const res = await httpsRequest(`${apiBaseUrl(config.ambiente)}/v1/bank_slips?${qs}`, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'partner-software-name': 'SistemaJessica',
+      'partner-software-version': '1.0.0',
+    },
+    agent,
+  });
+  if (res.status === 404 || res.status === 405) return { itens: [], suportado: false, recebidos: 0 };
+  if (res.status === 400) {
+    const qsSemStatus = new URLSearchParams({ page: String(page), size: String(size) });
+    const res2 = await httpsRequest(`${apiBaseUrl(config.ambiente)}/v1/bank_slips?${qsSemStatus}`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'partner-software-name': 'SistemaJessica',
+        'partner-software-version': '1.0.0',
+      },
+      agent,
+    });
+    if (res2.status >= 200 && res2.status < 300) {
+      const todos = listaBankSlipsC6(res2.json);
+      return {
+        itens: todos.filter((item) => isC6BoletoLiquidado(item)),
+        suportado: true,
+        recebidos: todos.length,
+      };
+    }
+  }
+  if (res.status < 200 || res.status >= 300) {
+    const msg = res.json?.message ?? res.json?.detail ?? res.raw ?? `Lista de boletos C6 falhou (${res.status}).`;
+    const err = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
+    err.status = res.status;
+    throw err;
+  }
+  const todos = listaBankSlipsC6(res.json);
+  return { itens: todos, suportado: true, recebidos: todos.length };
+}
+
 async function consultarBoletoC6Api({ config, certPath, keyPath, c6BoletoId }) {
   if (!c6BoletoId) throw new Error('Boleto sem ID C6 para consulta.');
   const token = await getC6AccessToken({ config, certPath, keyPath });
@@ -541,7 +628,7 @@ async function consultarBoletoC6Api({ config, certPath, keyPath, c6BoletoId }) {
   let resultado = extractC6BoletoResponse(res.json).raw ?? res.json;
   if (Array.isArray(resultado)) resultado = resultado[0] ?? {};
   return {
-    liquidado: isC6BoletoLiquidado(resultado),
+    liquidado: isC6BoletoLiquidado(res.json) || isC6BoletoLiquidado(resultado),
     resultado,
     dataPagamento: extractC6DataPagamento(resultado),
     valorPago: extractC6ValorPago(resultado, null),
@@ -867,6 +954,7 @@ module.exports = {
   getC6AccessToken,
   isC6BoletoLiquidado,
   referenciasC6,
+  listarBoletosC6Api,
   listarRecebiveisC6Api,
   listarTransacoesC6Api,
   makePixTxid,

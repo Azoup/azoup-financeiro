@@ -11,6 +11,8 @@ function isC6Payload(req, payload) {
   // Heurística C6: id estilo ULID / external_reference_id / bank_slip
   if (payload?.external_reference_id || payload?.bank_slip_id || payload?.bankSlipId) return true;
   if (payload?.data?.external_reference_id || payload?.data?.id) return true;
+  if (payload?.information?.external_reference_id || payload?.information?.id) return true;
+  if (String(payload?.service ?? '').toUpperCase().includes('BANK_SLIP')) return true;
   const event = String(payload?.event ?? payload?.type ?? '').toLowerCase();
   if (event.includes('bank_slip') || event.includes('boleto')) return true;
   return false;
