@@ -165,14 +165,14 @@ export default function ContasReceberScreen() {
   const [pagamentoAte, setPagamentoAte] = useState<string | null>(null);
   const [totalRecebido, setTotalRecebido] = useState(0);
   const [origemFilter, setOrigemFilter] = useState<OrigemFiltro>('todos');
-  const [situacaoFilter, setSituacaoFilter] = useState<SituacaoFiltro>('aberto');
+  const [situacaoFilter, setSituacaoFilter] = useState<SituacaoFiltro>('todos');
   const [segmentoFilter, setSegmentoFilter] = useState<string>('todos');
   const [bancoFilter, setBancoFilter] = useState<BancoFiltro>('todos');
   const [segmentos, setSegmentos] = useState<SegmentoClienteRow[]>([]);
   const [soRegistrando, setSoRegistrando] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
   const [draftOrigem, setDraftOrigem] = useState<OrigemFiltro>('todos');
-  const [draftSituacao, setDraftSituacao] = useState<SituacaoFiltro>('aberto');
+  const [draftSituacao, setDraftSituacao] = useState<SituacaoFiltro>('todos');
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [pdfId, setPdfId] = useState<string | null>(null);
@@ -474,7 +474,7 @@ export default function ContasReceberScreen() {
   const temFiltroAtivo =
     Boolean(search.trim()) ||
     origemFilter !== 'todos' ||
-    situacaoFilter !== 'aberto' ||
+    situacaoFilter !== 'todos' ||
     Boolean(vencimentoDe) ||
     Boolean(vencimentoAte) ||
     Boolean(pagamentoDe) ||
@@ -504,10 +504,10 @@ export default function ContasReceberScreen() {
     setSegmentoFilter('todos');
     setBancoFilter('todos');
     setOrigemFilter('todos');
-    setSituacaoFilter('aberto');
+    setSituacaoFilter('todos');
     setSoRegistrando(false);
     setDraftOrigem('todos');
-    setDraftSituacao('aberto');
+    setDraftSituacao('todos');
   };
 
   const enviarWhatsApp = async (item: ContaReceberListRow) => {

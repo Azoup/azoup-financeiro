@@ -1184,7 +1184,6 @@ async function selectInChunks<T>(ids: string[], run: (slice: string[]) => Promis
 }
 
 const PAGINA_CONTAS_RECEBER = 40;
-const STATUS_ABERTO = ['pendente', 'parcial', 'atrasado'];
 const STATUS_PAGO = ['pago', 'quitada', 'quitado'];
 const STATUS_CANCELADO = ['cancelado', 'cancelada'];
 
@@ -1214,13 +1213,6 @@ export type ContasReceberPagina = {
   /** Soma dos títulos pagos que entram no filtro, em todas as páginas. */
   totalRecebido: number;
 };
-
-function statusesDaSituacao(situacao: ContasReceberConsulta['situacao']): string[] | null {
-  if (situacao === 'pago') return STATUS_PAGO;
-  if (situacao === 'cancelado') return STATUS_CANCELADO;
-  if (situacao === 'aberto') return STATUS_ABERTO;
-  return null;
-}
 
 function textoBusca(valor: string | undefined): string {
   return String(valor ?? '')
@@ -1560,6 +1552,31 @@ async function hidratarContasReceber(userId: string, brutos: BoletoConsulta[]): 
   });
 }
 
+function diaFiltro(valor?: string | null): string | null {
+  const dia = String(valor ?? '').slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(dia) ? dia : null;
+}
+
+function periodoFiltro(de?: string | null, ate?: string | null): { de: string | null; ate: string | null } {
+  let inicio = diaFiltro(de);
+  let fim = diaFiltro(ate);
+  if (inicio && fim && inicio > fim) {
+    const troca = inicio;
+    inicio = fim;
+    fim = troca;
+  }
+  return { de: inicio, ate: fim };
+}
+
+function diaDentro(iso: string | null | undefined, de: string | null, ate: string | null): boolean {
+  if (!de && !ate) return true;
+  const dia = String(iso ?? '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dia)) return false;
+  if (de && dia < de) return false;
+  if (ate && dia > ate) return false;
+  return true;
+}
+
 function aplicarFiltrosBoleto(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   q: any,
@@ -1574,10 +1591,9 @@ function aplicarFiltrosBoleto(
   if (opts.banco === 'sicoob' || opts.banco === 'c6') query = query.eq('tipo_emissao', opts.banco);
   else if (opts.banco === 'sem_banco') query = query.eq('tipo_emissao', 'informativo');
   if (opts.statusRegistro) query = query.eq('status_registro', opts.statusRegistro);
-  if (opts.vencimentoDe) query = query.gte('data_vencimento', opts.vencimentoDe);
-  if (opts.vencimentoAte) query = query.lte('data_vencimento', opts.vencimentoAte);
-  if (opts.pagamentoDe) query = query.gte('data_liquidacao_sicoob', opts.pagamentoDe);
-  if (opts.pagamentoAte) query = query.lte('data_liquidacao_sicoob', opts.pagamentoAte);
+  const vencimento = periodoFiltro(opts.vencimentoDe, opts.vencimentoAte);
+  if (vencimento.de) query = query.gte('data_vencimento', vencimento.de);
+  if (vencimento.ate) query = query.lte('data_vencimento', vencimento.ate);
   const busca = textoBusca(opts.search);
   if (busca) {
     query = query.or(
@@ -1591,10 +1607,42 @@ type ChaveLista = {
   id: string;
   pagador_nome?: string | null;
   data_vencimento?: string | null;
+  data_liquidacao_sicoob?: string | null;
+  status_registro?: string | null;
   valor_documento?: number | null;
   mensalidades?: TituloFinanceiroRel | TituloFinanceiroRel[] | null;
   parcelas_venda?: TituloFinanceiroRel | TituloFinanceiroRel[] | null;
 };
+
+function pagamentoDaChave(row: ChaveLista, lado: 'mensalidade' | 'venda'): string | null {
+  const liquida = row.data_liquidacao_sicoob ? String(row.data_liquidacao_sicoob).slice(0, 10) : '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(liquida)) return liquida;
+  const rel = lado === 'venda' ? umRelacionado(row.parcelas_venda) : umRelacionado(row.mensalidades);
+  const titulo = rel?.data_pagamento ? String(rel.data_pagamento).slice(0, 10) : '';
+  return /^\d{4}-\d{2}-\d{2}$/.test(titulo) ? titulo : null;
+}
+
+function passaFiltroPagamento(row: ChaveLista, lado: 'mensalidade' | 'venda', opts: ContasReceberConsulta): boolean {
+  const periodo = periodoFiltro(opts.pagamentoDe, opts.pagamentoAte);
+  if (!periodo.de && !periodo.ate) return true;
+  return diaDentro(pagamentoDaChave(row, lado), periodo.de, periodo.ate);
+}
+
+function statusDaChave(row: ChaveLista, lado: 'mensalidade' | 'venda'): string {
+  const rel = lado === 'venda' ? umRelacionado(row.parcelas_venda) : umRelacionado(row.mensalidades);
+  return String(rel?.status ?? '');
+}
+
+function passaSituacao(row: ChaveLista, lado: 'mensalidade' | 'venda', situacao: ContasReceberConsulta['situacao']): boolean {
+  if (!situacao || situacao === 'todos' || situacao === 'pago') return true;
+  const status = statusDaChave(row, lado);
+  const registro = String(row.status_registro ?? '');
+  const pago = registro === 'pago' || STATUS_PAGO.includes(status);
+  const cancelado = STATUS_CANCELADO.includes(status);
+  if (situacao === 'aberto') return !pago && !cancelado;
+  if (situacao === 'cancelado') return cancelado;
+  return true;
+}
 
 /** Valor efetivamente recebido: valor_pago + juros do título; fallback no valor do documento. */
 function valorRecebidoChave(row: ChaveLista, lado: 'mensalidade' | 'venda'): number {
@@ -1624,10 +1672,10 @@ async function listarChavesPagas(
   const rel = lado === 'venda' ? 'parcelas_venda.status' : 'mensalidades.status';
   const select =
     lado === 'venda'
-      ? `id, pagador_nome, data_vencimento, valor_documento, parcelas_venda!inner(status, valor_pago, desconto, juros)${
+      ? `id, pagador_nome, data_vencimento, data_liquidacao_sicoob, valor_documento, parcelas_venda!inner(status, valor_pago, desconto, juros)${
           segmento ? ', vendas!inner(clientes!inner(segmento_cliente_codigo))' : ''
         }`
-      : `id, pagador_nome, data_vencimento, valor_documento, mensalidades!inner(status, valor_pago, desconto, juros${
+      : `id, pagador_nome, data_vencimento, data_liquidacao_sicoob, valor_documento, mensalidades!inner(status, valor_pago, desconto, juros, data_pagamento${
           segmento ? ', clientes!inner(segmento_cliente_codigo)' : ''
         })`;
 
@@ -1666,7 +1714,7 @@ async function listarChavesPagas(
   ]);
   const unicos = new Map<string, ChaveLista>();
   for (const row of [...peloBanco, ...peloTitulo]) unicos.set(row.id, row);
-  return [...unicos.values()].sort(ordenarChaves);
+  return [...unicos.values()].filter((row) => passaFiltroPagamento(row, lado, opts)).sort(ordenarChaves);
 }
 
 async function listarChavesLado(
@@ -1676,17 +1724,15 @@ async function listarChavesLado(
 ): Promise<ChaveLista[]> {
   if (opts.situacao === 'pago') return listarChavesPagas(userId, lado, opts);
 
-  const statuses = statusesDaSituacao(opts.situacao);
   const segmento =
     opts.segmentoCodigo && opts.segmentoCodigo !== 'todos' ? opts.segmentoCodigo.trim() : null;
-  const filtrarParcelaNoApp = lado === 'venda' && Boolean(statuses);
   const select =
     lado === 'venda'
-      ? `id, pagador_nome, data_vencimento, valor_documento, parcelas_venda(status)${
+      ? `id, pagador_nome, data_vencimento, data_liquidacao_sicoob, status_registro, valor_documento, parcelas_venda(status)${
           segmento ? ', vendas!inner(clientes!inner(segmento_cliente_codigo))' : ''
         }`
-      : `id, pagador_nome, data_vencimento, valor_documento, mensalidades${
-          statuses || segmento ? '!inner' : ''
+      : `id, pagador_nome, data_vencimento, data_liquidacao_sicoob, status_registro, valor_documento, mensalidades${
+          segmento ? '!inner' : ''
         }(status, cliente_id, data_pagamento${
           segmento ? ', clientes!inner(segmento_cliente_codigo)' : ''
         })`;
@@ -1706,12 +1752,7 @@ async function listarChavesLado(
         segmento,
       );
     }
-    if (statuses && !filtrarParcelaNoApp) {
-      q = q.in('mensalidades.status', statuses);
-      if (opts.situacao === 'aberto') q = q.neq('status_registro', 'pago');
-    } else if (opts.situacao === 'aberto') {
-      q = q.neq('status_registro', 'pago');
-    }
+    if (opts.situacao === 'aberto') q = q.neq('status_registro', 'pago');
     return q
       .order('pagador_nome', { ascending: true })
       .order('data_vencimento', { ascending: true })
@@ -1722,17 +1763,10 @@ async function listarChavesLado(
   for (let from = 0; ; from += 1000) {
     const { data, error } = await montar().range(from, from + 999);
     if (error) throw new Error(error.message);
-    const rows = (data ?? []) as (ChaveLista & {
-      parcelas_venda?: { status?: string } | { status?: string }[] | null;
-    })[];
+    const rows = (data ?? []) as ChaveLista[];
     for (const row of rows) {
-      if (filtrarParcelaNoApp && statuses) {
-        const rel = row.parcelas_venda;
-        const st = Array.isArray(rel) ? rel[0]?.status : rel?.status;
-        if (st && STATUS_CANCELADO.includes(st)) continue;
-        if (opts.situacao === 'aberto' && st && STATUS_PAGO.includes(st)) continue;
-        if (opts.situacao === 'cancelado' && st && !STATUS_CANCELADO.includes(st)) continue;
-      }
+      if (!passaSituacao(row, lado, opts.situacao)) continue;
+      if (!passaFiltroPagamento(row, lado, opts)) continue;
       out.push(row);
     }
     if (!data || data.length < 1000) break;
