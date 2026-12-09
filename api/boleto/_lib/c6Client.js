@@ -438,9 +438,19 @@ function isC6BoletoLiquidado(resultado) {
   );
 }
 
+function primeiroPagamentoC6(fonte) {
+  const lista = fonte?.payments ?? fonte?.payment_history;
+  if (!Array.isArray(lista)) return null;
+  return lista.find((item) => item && typeof item === 'object') ?? null;
+}
+
 function extractC6DataPagamento(resultado) {
   const fonte = unwrapC6Fonte(resultado);
+  const pago = primeiroPagamentoC6(fonte);
   const raw =
+    pago?.payment_date ??
+    pago?.date ??
+    pago?.credit_date ??
     fonte.payment_date ??
     fonte.paid_at ??
     fonte.settlement_date ??
@@ -454,7 +464,8 @@ function extractC6ValorPago(resultado, fallback) {
   const face = Number(fonte.amount ?? fallback);
   const faceOk = Number.isFinite(face) && face > 0 ? face : null;
   const encargos = encargosExplicitosC6(fonte);
-  const pagoDireto = Number(fonte.amount_paid ?? fonte.paid_amount ?? fonte.payment_amount);
+  const pago = primeiroPagamentoC6(fonte);
+  const pagoDireto = Number(fonte.amount_paid ?? fonte.paid_amount ?? pago?.amount ?? fonte.payment_amount);
   if (Number.isFinite(pagoDireto) && pagoDireto > 0) {
     if (encargos > 0 && faceOk && pagoDireto <= faceOk + 0.009) return pagoDireto + encargos;
     return pagoDireto;
@@ -555,8 +566,38 @@ async function consultarBoletoC6PorExternalId({ config, certPath, keyPath, exter
   };
 }
 
-/** Lista boletos no C6. status=PAID devolve os já pagos, para a baixa não depender de um GET por vez. */
-async function listarBoletosC6Api({ config, certPath, keyPath, status = 'PAID', page = 1, size = 100 }) {
+function normalizarSlipListaC6(item) {
+  if (!item || typeof item !== 'object') return item;
+  const bank =
+    item.payment_method?.bank_slip && typeof item.payment_method.bank_slip === 'object'
+      ? item.payment_method.bank_slip
+      : {};
+  const pago = primeiroPagamentoC6(item);
+  return {
+    ...bank,
+    ...item,
+    our_number: item.our_number ?? bank.our_number ?? null,
+    bar_code: item.bar_code ?? bank.bar_code ?? null,
+    digitable_line: item.digitable_line ?? bank.digitable_line ?? null,
+    payment_date: item.payment_date ?? pago?.payment_date ?? pago?.date ?? pago?.credit_date ?? null,
+    amount_paid: item.amount_paid ?? (Number(pago?.amount) > 0 ? Number(pago.amount) : undefined),
+  };
+}
+
+/**
+ * Lista boletos pagos. O C6 entrega isso em /v2/bank_slips com status=PAID
+ * e o período payment_date_from/to. A página começa em 0. O corpo vem em content.
+ */
+async function listarBoletosC6Api({
+  config,
+  certPath,
+  keyPath,
+  status = 'PAID',
+  page = 0,
+  size = 100,
+  paymentDateFrom,
+  paymentDateTo,
+}) {
   const token = await getC6AccessToken({ config, certPath, keyPath });
   const agent = createMtlsAgent(certPath, keyPath);
   const qs = new URLSearchParams({
@@ -564,44 +605,57 @@ async function listarBoletosC6Api({ config, certPath, keyPath, status = 'PAID', 
     page: String(page),
     size: String(size),
   });
-  const res = await httpsRequest(`${apiBaseUrl(config.ambiente)}/v1/bank_slips?${qs}`, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'partner-software-name': 'SistemaJessica',
-      'partner-software-version': '1.0.0',
-    },
-    agent,
-  });
-  if (res.status === 404 || res.status === 405) return { itens: [], suportado: false, recebidos: 0 };
-  if (res.status === 400) {
-    const qsSemStatus = new URLSearchParams({ page: String(page), size: String(size) });
-    const res2 = await httpsRequest(`${apiBaseUrl(config.ambiente)}/v1/bank_slips?${qsSemStatus}`, {
+  if (paymentDateFrom) qs.set('payment_date_from', paymentDateFrom);
+  if (paymentDateTo) qs.set('payment_date_to', paymentDateTo);
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    'partner-software-name': 'SistemaJessica',
+    'partner-software-version': '1.0.0',
+  };
+  const base = apiBaseUrl(config.ambiente);
+  const porId = new Map();
+  let suportado = false;
+  let totalPages = 0;
+  let pageNum = Number(page) || 0;
+  let ultimoErro = null;
+  for (const versao of ['v2', 'v1']) {
+    const res = await httpsRequest(`${base}/${versao}/bank_slips?${qs}`, {
       method: 'GET',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'partner-software-name': 'SistemaJessica',
-        'partner-software-version': '1.0.0',
-      },
+      headers,
       agent,
     });
-    if (res2.status >= 200 && res2.status < 300) {
-      const todos = listaBankSlipsC6(res2.json);
-      return {
-        itens: todos.filter((item) => isC6BoletoLiquidado(item)),
-        suportado: true,
-        recebidos: todos.length,
-      };
+    if (res.status === 404 || res.status === 405) continue;
+    if (res.status < 200 || res.status >= 300) {
+      const msg =
+        res.json?.message ??
+        res.json?.detail ??
+        res.json?.title ??
+        res.raw ??
+        `Lista C6 ${versao} falhou (${res.status}).`;
+      const err = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
+      err.status = res.status;
+      ultimoErro = err;
+      continue;
+    }
+    suportado = true;
+    const json = res.json ?? {};
+    totalPages = Math.max(totalPages, Number(json.total_pages ?? json.totalPages ?? 0) || 0);
+    pageNum = Number(json.page ?? page) || 0;
+    for (const item of listaBankSlipsC6(json).map(normalizarSlipListaC6)) {
+      const chave = String(item?.id || item?.external_reference_id || item?.bar_code || '').trim();
+      if (!chave || porId.has(chave)) continue;
+      porId.set(chave, item);
     }
   }
-  if (res.status < 200 || res.status >= 300) {
-    const msg = res.json?.message ?? res.json?.detail ?? res.raw ?? `Lista de boletos C6 falhou (${res.status}).`;
-    const err = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
-    err.status = res.status;
-    throw err;
-  }
-  const todos = listaBankSlipsC6(res.json);
-  return { itens: todos, suportado: true, recebidos: todos.length };
+  if (!suportado && ultimoErro) throw ultimoErro;
+  const itens = [...porId.values()];
+  return {
+    itens,
+    suportado,
+    recebidos: itens.length,
+    totalPages,
+    page: pageNum,
+  };
 }
 
 async function consultarBoletoC6Api({ config, certPath, keyPath, c6BoletoId }) {

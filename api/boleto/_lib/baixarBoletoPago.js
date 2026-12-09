@@ -1473,17 +1473,32 @@ function indexarBoletosC6(boletos) {
 
 function acharBoletoNaListaC6(mapas, slip) {
   if (!slip || typeof slip !== 'object') return null;
+  const bank = slip.payment_method?.bank_slip && typeof slip.payment_method.bank_slip === 'object' ? slip.payment_method.bank_slip : {};
   const id = String(slip.id || slip.bank_slip_id || '').trim();
   if (id && mapas.porId.get(id)) return mapas.porId.get(id);
-  const ext = String(slip.external_reference_id || slip.externalReferenceId || '').trim();
+  const ext = String(slip.external_reference_id || slip.externalReferenceId || bank.your_number || '').trim();
   if (ext && mapas.porExt.get(ext)) return mapas.porExt.get(ext);
-  const nosso = chaveNumeroC6(slip.our_number ?? slip.ourNumber);
+  const nosso = chaveNumeroC6(slip.our_number ?? slip.ourNumber ?? bank.our_number);
   if (nosso && mapas.porNosso.get(nosso)) return mapas.porNosso.get(nosso);
-  const barra = chaveNumeroC6(slip.bar_code || slip.barcode);
+  const barra = chaveNumeroC6(slip.bar_code || slip.barcode || bank.bar_code);
   if (barra.length >= 44 && mapas.porBarra.get(barra)) return mapas.porBarra.get(barra);
-  const linha = chaveNumeroC6(slip.digitable_line || slip.digitableLine);
+  const linha = chaveNumeroC6(slip.digitable_line || slip.digitableLine || bank.digitable_line);
   if (linha.length >= 47 && mapas.porBarra.get(linha)) return mapas.porBarra.get(linha);
   return null;
+}
+
+function somarDiasIso(iso, dias) {
+  const [ano, mes, dia] = String(iso).slice(0, 10).split('-').map(Number);
+  const data = new Date(Date.UTC(ano, mes - 1, dia));
+  data.setUTCDate(data.getUTCDate() + dias);
+  return data.toISOString().slice(0, 10);
+}
+
+function periodoPagamentoC6(indice) {
+  const hoje = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
+  const fim = somarDiasIso(hoje, -Math.max(0, indice) * 31);
+  const inicio = somarDiasIso(fim, -30);
+  return { paymentDateFrom: inicio, paymentDateTo: fim };
 }
 
 async function buscarBoletoC6PelaReferencia(admin, externalId) {
@@ -1517,57 +1532,58 @@ async function baixarPagosListadosC6(admin, userId, pagina, deadline) {
   const abertos = await listarBoletosC6Abertos(admin, userId);
   if (!abertos.length) return { resultados, esgotado: true };
   const mapas = indexarBoletosC6(abertos);
+  const periodo = periodoPagamentoC6(pagina);
+  const quitados = new Set();
   let esgotado = true;
 
   for (const emitenteId of emitentes) {
-    if (Date.now() > deadline) break;
+    if (Date.now() > deadline) {
+      esgotado = false;
+      break;
+    }
     let creds = null;
     try {
       creds = await loadC6Credentials(admin, userId, emitenteId);
-      let lista = await listarBoletosC6Api({
-        config: creds.config,
-        certPath: creds.certPath,
-        keyPath: creds.keyPath,
-        status: 'PAID',
-        page: pagina + 1,
-        size: 100,
-      });
-      if (pagina === 0 && lista.suportado && !(lista.itens ?? []).length && !(lista.recebidos > 0)) {
-        const paginaZero = await listarBoletosC6Api({
+      for (let page = 0; page < 8; page += 1) {
+        if (Date.now() > deadline) {
+          esgotado = false;
+          break;
+        }
+        const lista = await listarBoletosC6Api({
           config: creds.config,
           certPath: creds.certPath,
           keyPath: creds.keyPath,
           status: 'PAID',
-          page: 0,
+          page,
           size: 100,
+          paymentDateFrom: periodo.paymentDateFrom,
+          paymentDateTo: periodo.paymentDateTo,
         });
-        if ((paginaZero.itens ?? []).length || paginaZero.recebidos > 0) lista = paginaZero;
-      }
-      if (!lista.suportado) continue;
-      if ((lista.recebidos ?? lista.itens?.length ?? 0) >= 100) esgotado = false;
-      for (const slip of lista.itens ?? []) {
-        if (Date.now() > deadline) break;
-        if (!isC6BoletoLiquidado(slip) && !statusParecePagoC6(slip)) continue;
-        const boleto = acharBoletoNaListaC6(mapas, slip);
-        if (!boleto) continue;
-        const id = String(slip.id || slip.bank_slip_id || '').trim();
-        const ext = String(slip.external_reference_id || slip.externalReferenceId || '').trim();
-        await gravarIdC6(admin, boleto, idC6Util(id) || id, ext || externalIdDoBoleto(boleto));
-        const baixa = await aplicarBaixaBoleto(admin, userId, boleto, {
-          dataPagamento: extractC6DataPagamento(slip),
-          valorPago: extractC6ValorPago(slip, boleto.valor_documento),
-          origem: 'LISTA_PAGA_C6',
-          payload: slip,
-        });
-        resultados.push({ boletoId: boleto.id, origem: 'LISTA_PAGA_C6', ...baixa });
-        mapas.porId.delete(String(boleto.c6_boleto_id || '').trim());
-        mapas.porExt.delete(externalIdDoBoleto(boleto));
+        if (!lista.suportado) break;
+        for (const slip of lista.itens ?? []) {
+          if (!isC6BoletoLiquidado(slip) && !statusParecePagoC6(slip)) continue;
+          const boleto = acharBoletoNaListaC6(mapas, slip);
+          if (!boleto || quitados.has(boleto.id)) continue;
+          quitados.add(boleto.id);
+          const bank = slip.payment_method?.bank_slip && typeof slip.payment_method.bank_slip === 'object' ? slip.payment_method.bank_slip : {};
+          const id = String(slip.id || slip.bank_slip_id || '').trim();
+          const ext = String(slip.external_reference_id || slip.externalReferenceId || bank.your_number || '').trim();
+          await gravarIdC6(admin, boleto, idC6Util(id) || id, ext || externalIdDoBoleto(boleto));
+          const baixa = await aplicarBaixaBoleto(admin, userId, boleto, {
+            dataPagamento: extractC6DataPagamento(slip),
+            valorPago: extractC6ValorPago(slip, boleto.valor_documento),
+            origem: 'LISTA_PAGA_C6',
+            payload: slip,
+          });
+          resultados.push({ boletoId: boleto.id, origem: 'LISTA_PAGA_C6', ...baixa });
+        }
+        const total = Number(lista.totalPages) || 0;
+        const atual = Number(lista.page ?? page) || 0;
+        if (total > 0) {
+          if (atual + 1 >= total) break;
+        } else if ((lista.recebidos ?? 0) < 100) break;
       }
     } catch (e) {
-      if (e.status === 400) {
-        esgotado = true;
-        continue;
-      }
       resultados.push({ boletoId: null, origem: 'LISTA_PAGA_C6', baixado: false, erro: e.message });
     } finally {
       if (creds && !creds.bundled) {
