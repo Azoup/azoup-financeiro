@@ -318,38 +318,91 @@ function extractC6BoletoResponse(json) {
   };
 }
 
-function fonteC6(resultado) {
+function objetoC6(value) {
+  if (!value) return null;
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return typeof value === 'object' ? value : null;
+}
+
+function statusPagoC6(status) {
+  const s = String(status ?? '').toLowerCase();
+  if (!s || s.includes('cancel')) return false;
+  return (
+    s.includes('paid') ||
+    s.includes('pago') ||
+    s.includes('liquid') ||
+    s.includes('settled') ||
+    s.includes('receb') ||
+    s.includes('credit') ||
+    s === 'done' ||
+    s.replace(/[\s_-]/g, '').includes('waitingconfirmation')
+  );
+}
+
+/** O aviso de pago do C6 traz o boleto dentro de `information`, às vezes como JSON em string. */
+function unwrapC6Fonte(resultado) {
   if (!resultado || typeof resultado !== 'object') return {};
-  const nested = resultado.bank_slip ?? resultado.boleto ?? resultado.data ?? {};
-  return { ...(typeof nested === 'object' && nested ? nested : {}), ...resultado };
+  const aninhado = objetoC6(resultado.bank_slip) ?? objetoC6(resultado.boleto) ?? objetoC6(resultado.data) ?? {};
+  const base = { ...aninhado, ...resultado };
+  let info = objetoC6(base.information) ?? objetoC6(base.payment);
+  if (info && typeof info.information === 'string') {
+    const interno = objetoC6(info.information);
+    if (interno) info = { ...info, ...interno };
+  }
+  const merged = info ? { ...base, ...info } : base;
+  const candidatos = [
+    info?.status,
+    info?.situation,
+    info?.payment_status,
+    aninhado.status,
+    aninhado.situation,
+    resultado.status,
+    resultado.payment_status,
+  ];
+  const pago = candidatos.find((status) => statusPagoC6(status));
+  if (pago) merged.status = pago;
+  return merged;
+}
+
+function encargosExplicitosC6(fonte) {
+  const fine = Number(fonte.fine_amount ?? fonte.paid_fine_amount ?? fonte.fine_paid);
+  const interest = Number(fonte.interest_amount ?? fonte.paid_interest_amount ?? fonte.interest_paid);
+  const multa = Number.isFinite(fine) && fine > 0 ? fine : 0;
+  const juros = Number.isFinite(interest) && interest > 0 ? interest : 0;
+  return multa + juros;
 }
 
 function isC6BoletoLiquidado(resultado) {
-  const fonte = fonteC6(resultado);
+  const fonte = unwrapC6Fonte(resultado);
   const status = String(
     fonte.status ?? fonte.situation ?? fonte.state ?? fonte.payment_status ?? '',
   ).toLowerCase();
   if (status.includes('cancel')) return false;
-  if (
-    status.includes('paid') ||
-    status.includes('pago') ||
-    status.includes('liquid') ||
-    status.includes('settled') ||
-    status.includes('receb') ||
-    status.includes('credit') ||
-    status === 'done'
-  ) {
-    return true;
-  }
+  if (statusPagoC6(status)) return true;
   const pago = Number(fonte.amount_paid ?? fonte.paid_amount ?? fonte.payment?.amount ?? 0);
   if (Number.isFinite(pago) && pago > 0) return true;
   if (fonte.payment_date || fonte.paid_at || fonte.settlement_date) return true;
   const payments = fonte.payments ?? fonte.payment_history;
-  return Array.isArray(payments) && payments.length > 0;
+  return (
+    Array.isArray(payments) &&
+    payments.some((item) => {
+      if (!item || typeof item !== 'object') return false;
+      const itemStatus = String(item.status ?? '').toLowerCase();
+      if (itemStatus.includes('cancel') || itemStatus.includes('fail')) return false;
+      return statusPagoC6(itemStatus) || Boolean(item.payment_date || item.paid_at);
+    })
+  );
 }
 
 function extractC6DataPagamento(resultado) {
-  const fonte = fonteC6(resultado);
+  const fonte = unwrapC6Fonte(resultado);
   const raw =
     fonte.payment_date ??
     fonte.paid_at ??
@@ -360,11 +413,29 @@ function extractC6DataPagamento(resultado) {
 }
 
 function extractC6ValorPago(resultado, fallback) {
-  const fonte = fonteC6(resultado);
-  const pago = Number(fonte.amount_paid ?? fonte.paid_amount ?? fonte.payment?.amount);
-  if (Number.isFinite(pago) && pago > 0) return pago;
+  const fonte = unwrapC6Fonte(resultado);
   const face = Number(fonte.amount ?? fallback);
-  return Number.isFinite(face) && face > 0 ? face : null;
+  const faceOk = Number.isFinite(face) && face > 0 ? face : null;
+  const encargos = encargosExplicitosC6(fonte);
+  const pagoDireto = Number(fonte.amount_paid ?? fonte.paid_amount ?? fonte.payment_amount);
+  if (Number.isFinite(pagoDireto) && pagoDireto > 0) {
+    if (encargos > 0 && faceOk && pagoDireto <= faceOk + 0.009) return pagoDireto + encargos;
+    return pagoDireto;
+  }
+  const avisoDePagamento = Boolean(fonte.payment_date || fonte.paid_at || fonte.settlement_date);
+  if (avisoDePagamento && faceOk) {
+    return encargos > 0 ? faceOk + encargos : faceOk;
+  }
+  if (encargos > 0 && faceOk) return faceOk + encargos;
+  return faceOk;
+}
+
+function referenciasC6(payload) {
+  const fonte = unwrapC6Fonte(payload);
+  return {
+    id: String(fonte.id ?? fonte.bank_slip_id ?? fonte.bankSlipId ?? fonte.boleto_id ?? '').trim(),
+    externalId: String(fonte.external_reference_id ?? fonte.externalReferenceId ?? '').trim(),
+  };
 }
 
 async function emitirBoletoC6Api({ config, certPath, keyPath, payload }) {
@@ -742,6 +813,7 @@ module.exports = {
   extractC6ValorPago,
   getC6AccessToken,
   isC6BoletoLiquidado,
+  referenciasC6,
   listarRecebiveisC6Api,
   listarTransacoesC6Api,
   makePixTxid,

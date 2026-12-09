@@ -92,6 +92,9 @@ function httpsRequest(url, { method = 'GET', headers = {}, body, agent }) {
         });
       },
     );
+    req.setTimeout(20000, () => {
+      req.destroy(new Error('Tempo esgotado ao falar com o Sicoob.'));
+    });
     req.on('error', reject);
     if (body) req.write(body);
     req.end();

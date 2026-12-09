@@ -334,6 +334,17 @@ export default function ContasReceberScreen() {
                   visibilityTime: 9000,
                 });
               }
+              const c6Erro = (r.resultados ?? []).find(
+                (item) => item.erro && String(item.origem ?? '').toUpperCase().includes('C6'),
+              );
+              if (c6Erro) {
+                Toast.show({
+                  type: 'error',
+                  text1: 'Não consegui baixar os boletos do C6',
+                  text2: String(c6Erro.erro ?? ''),
+                  visibilityTime: 9000,
+                });
+              }
             }
             const erros = (r.resultados ?? []).filter((item) => item.erro && item.origem !== 'movimentacao');
             if (i === 0 && erros.length > 0 && erros.length === (r.resultados ?? []).length) {

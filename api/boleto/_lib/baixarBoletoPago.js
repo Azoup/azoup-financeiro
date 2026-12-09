@@ -17,6 +17,7 @@ const {
   extractC6DataPagamento,
   extractC6ValorPago,
   isC6BoletoLiquidado,
+  referenciasC6,
 } = require('./c6Client');
 const { loadC6CredentialsForBoleto } = require('./c6Credentials');
 
@@ -690,7 +691,12 @@ async function consultarEBaixarBoletoC6(admin, userId, boleto, origem = 'POLLING
     }
 
     if (!boleto.c6_boleto_id) {
-      return { baixado: false, motivo: 'sem_id_c6', boletoId: boleto.id };
+      return {
+        baixado: false,
+        motivo: 'sem_id_c6',
+        boletoId: boleto.id,
+        erro: 'Boleto C6 sem identificador para consultar o pagamento.',
+      };
     }
 
     const consulta = await consultarBoletoC6Api({
@@ -737,12 +743,14 @@ async function consultarEBaixarBoleto(admin, userId, boletoId, origem = 'POLLING
     .single();
   if (error || !boleto) throw new Error('Boleto não encontrado.');
 
-  if (boleto.status_registro !== 'registrado') {
-    return { baixado: false, motivo: 'nao_elegivel', boletoId };
+  if (boleto.tipo_emissao === 'c6') {
+    const aberto = boleto.status_registro === 'registrado' || boleto.status_registro === 'pendente';
+    if (!aberto) return { baixado: false, motivo: 'nao_elegivel', boletoId };
+    return consultarEBaixarBoletoC6(admin, userId, boleto, origem.includes('C6') ? origem : 'POLLING_C6');
   }
 
-  if (boleto.tipo_emissao === 'c6') {
-    return consultarEBaixarBoletoC6(admin, userId, boleto, origem.includes('C6') ? origem : 'POLLING_C6');
+  if (boleto.status_registro !== 'registrado') {
+    return { baixado: false, motivo: 'nao_elegivel', boletoId };
   }
   if (boleto.tipo_emissao === 'sicoob') {
     return consultarEBaixarBoletoSicoob(admin, userId, boleto, origem);
@@ -814,17 +822,9 @@ async function baixarPorWebhookPayload(admin, payload) {
 }
 
 async function baixarPorWebhookPayloadC6(admin, payload) {
-  const c6Id = String(
-    payload?.id ??
-      payload?.bank_slip_id ??
-      payload?.bankSlipId ??
-      payload?.boleto_id ??
-      payload?.data?.id ??
-      '',
-  ).trim();
-  const externalId = String(
-    payload?.external_reference_id ?? payload?.externalReferenceId ?? payload?.data?.external_reference_id ?? '',
-  ).trim();
+  const refs = referenciasC6(payload);
+  const c6Id = refs.id;
+  const externalId = refs.externalId;
 
   if (!c6Id && !externalId) {
     throw new Error('Webhook C6 sem id do boleto.');
@@ -838,13 +838,27 @@ async function baixarPorWebhookPayloadC6(admin, payload) {
     }
   }
 
-  let query = admin.from('boletos_parcela_venda').select('*').eq('tipo_emissao', 'c6');
-  if (c6Id) query = query.eq('c6_boleto_id', c6Id);
-  else query = query.eq('c6_external_id', externalId);
-
-  const { data: boletos, error } = await query.limit(1);
-  if (error) throw new Error(error.message);
-  const boleto = boletos?.[0];
+  let boleto = null;
+  if (c6Id) {
+    const { data, error } = await admin
+      .from('boletos_parcela_venda')
+      .select('*')
+      .eq('tipo_emissao', 'c6')
+      .eq('c6_boleto_id', c6Id)
+      .limit(1);
+    if (error) throw new Error(error.message);
+    boleto = data?.[0] ?? null;
+  }
+  if (!boleto && externalId) {
+    const { data, error } = await admin
+      .from('boletos_parcela_venda')
+      .select('*')
+      .eq('tipo_emissao', 'c6')
+      .eq('c6_external_id', externalId)
+      .limit(1);
+    if (error) throw new Error(error.message);
+    boleto = data?.[0] ?? null;
+  }
   if (!boleto) {
     return { baixado: false, motivo: 'boleto_nao_encontrado' };
   }
@@ -862,8 +876,8 @@ async function baixarPorWebhookPayloadC6(admin, payload) {
   }
 
   return aplicarBaixaBoleto(admin, boleto.user_id, boleto, {
-    dataPagamento: extractC6DataPagamento(statusObj),
-    valorPago: extractC6ValorPago(statusObj, boleto.valor_documento),
+    dataPagamento: extractC6DataPagamento(payload),
+    valorPago: extractC6ValorPago(payload, boleto.valor_documento),
     origem: 'WEBHOOK_C6',
     payload,
   });
@@ -1140,19 +1154,26 @@ async function baixarLiquidacoesSicoob(admin, userId, rodada, janelas, deadline)
     cleanupCert(creds.certPath);
   }
 
-  return { baixados, resultados };
+  const ipBloqueado = resultados.some((item) =>
+    /IPs autorizados|bloqueou o IP/i.test(String(item.erro ?? '')),
+  );
+  return { baixados, resultados, ipBloqueado };
 }
 
 async function listarBoletosParaConsulta(admin, userId, limit, tipo) {
   const hoje = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
   const base = () => {
-    let query = admin
-      .from('boletos_parcela_venda')
-      .select('id')
-      .eq('user_id', userId)
-      .eq('status_registro', 'registrado');
-    if (tipo) query = query.eq('tipo_emissao', tipo);
-    else query = query.in('tipo_emissao', ['sicoob', 'c6']);
+    let query = admin.from('boletos_parcela_venda').select('id').eq('user_id', userId);
+    if (tipo === 'c6') {
+      query = query
+        .eq('tipo_emissao', 'c6')
+        .in('status_registro', ['registrado', 'pendente'])
+        .or('c6_boleto_id.not.is.null,pix_txid.not.is.null');
+    } else if (tipo) {
+      query = query.eq('tipo_emissao', tipo).eq('status_registro', 'registrado');
+    } else {
+      query = query.in('tipo_emissao', ['sicoob', 'c6']).eq('status_registro', 'registrado');
+    }
     return query;
   };
 
@@ -1175,16 +1196,149 @@ async function listarBoletosParaConsulta(admin, userId, limit, tipo) {
   return [...escolhidos, ...(futuros ?? [])];
 }
 
-function montarLoteConsulta(sicoob, c6, limit) {
-  const lote = [];
-  let i = 0;
-  let j = 0;
-  while (lote.length < limit && (i < sicoob.length || j < c6.length)) {
-    if (i < sicoob.length) lote.push(sicoob[i++]);
-    if (lote.length >= limit) break;
-    if (j < c6.length) lote.push(c6[j++]);
+function erroIpSicoob(mensagem) {
+  return /IPs autorizados|bloqueou o IP/i.test(String(mensagem ?? ''));
+}
+
+async function consultarFila(admin, userId, fila, origem, deadline) {
+  const resultados = [];
+  for (const row of fila) {
+    if (Date.now() > deadline) break;
+    try {
+      const r = await consultarEBaixarBoleto(admin, userId, row.id, origem);
+      resultados.push({ boletoId: row.id, origem, ...r });
+    } catch (e) {
+      await admin
+        .from('boletos_parcela_venda')
+        .update({ ultima_consulta_sicoob: new Date().toISOString() })
+        .eq('id', row.id);
+      resultados.push({ boletoId: row.id, origem, baixado: false, erro: e.message });
+    }
   }
-  return lote;
+  return resultados;
+}
+
+function valorPagoDoPayload(boleto, payload) {
+  if (boleto?.tipo_emissao === 'c6') return extractC6ValorPago(payload, boleto.valor_documento);
+  return valorPagoPeloCliente(tituloDoPayload(payload), boleto?.valor_documento);
+}
+
+async function completarJurosDasBaixasAnteriores(admin, userId, pagina, deadline) {
+  const tamanho = 80;
+  const from = Math.max(0, pagina) * tamanho;
+  const { data, error } = await admin
+    .from('historico_boleto_sicoob')
+    .select('boleto_id, payload_resposta')
+    .eq('usuario_id', userId)
+    .eq('acao', 'BAIXA_AUTOMATICA')
+    .order('criado_em', { ascending: false })
+    .range(from, from + tamanho - 1);
+  if (error) throw new Error(error.message);
+  const linhas = data ?? [];
+  if (!linhas.length) return { resultados: [], esgotado: true };
+
+  const porBoleto = new Map();
+  for (const row of linhas) {
+    if (row.boleto_id && row.payload_resposta && !porBoleto.has(row.boleto_id)) {
+      porBoleto.set(row.boleto_id, row.payload_resposta);
+    }
+  }
+  const ids = [...porBoleto.keys()];
+  const resultados = [];
+  if (ids.length) {
+    const { data: boletos, error: erroBoletos } = await admin
+      .from('boletos_parcela_venda')
+      .select('*')
+      .in('id', ids)
+      .eq('user_id', userId);
+    if (erroBoletos) throw new Error(erroBoletos.message);
+    for (const boleto of boletos ?? []) {
+      if (Date.now() > deadline) break;
+      const payload = porBoleto.get(boleto.id);
+      const valorPago = valorPagoDoPayload(boleto, payload);
+      const juros = jurosDoPagamento(boleto, { payload, valorPago });
+      if (!(juros > 0)) continue;
+      const aplicado = await aplicarJurosRecebido(admin, boleto, juros);
+      if (aplicado.aplicado) {
+        resultados.push({
+          boletoId: boleto.id,
+          origem: 'juros_anterior',
+          baixado: true,
+          juros: aplicado.juros,
+        });
+      }
+    }
+  }
+  return { resultados, esgotado: linhas.length < tamanho };
+}
+
+async function listarPagosAtrasadosSemJuros(admin, userId, tipo, limit) {
+  const { data, error } = await admin
+    .from('boletos_parcela_venda')
+    .select('*')
+    .eq('user_id', userId)
+    .eq('tipo_emissao', tipo)
+    .eq('status_registro', 'pago')
+    .order('ultima_consulta_sicoob', { ascending: true, nullsFirst: true })
+    .limit(100);
+  if (error) throw new Error(error.message);
+  const atrasados = (data ?? []).filter((boleto) => {
+    const venc = String(boleto.data_vencimento || '').slice(0, 10);
+    const liq = String(boleto.data_liquidacao_sicoob || '').slice(0, 10);
+    return Boolean(venc && liq && liq > venc);
+  });
+  if (!atrasados.length) return [];
+
+  const mensIds = [...new Set(atrasados.map((boleto) => boleto.mensalidade_id).filter(Boolean))];
+  const parcIds = [...new Set(atrasados.map((boleto) => boleto.parcela_id).filter(Boolean))];
+  const semJurosMens = new Set();
+  const semJurosParc = new Set();
+  if (mensIds.length) {
+    const { data: mens, error: erroMens } = await admin.from('mensalidades').select('id, juros').in('id', mensIds);
+    if (erroMens) throw new Error(erroMens.message);
+    for (const mensalidade of mens ?? []) {
+      if (reaisParaCentavos(mensalidade.juros) <= 0) semJurosMens.add(mensalidade.id);
+    }
+  }
+  if (parcIds.length) {
+    const { data: parcelas, error: erroParcelas } = await admin
+      .from('parcelas_venda')
+      .select('id, juros')
+      .in('id', parcIds);
+    if (erroParcelas) throw new Error(erroParcelas.message);
+    for (const parcela of parcelas ?? []) {
+      if (reaisParaCentavos(parcela.juros) <= 0) semJurosParc.add(parcela.id);
+    }
+  }
+  return atrasados
+    .filter(
+      (boleto) =>
+        (boleto.mensalidade_id && semJurosMens.has(boleto.mensalidade_id)) ||
+        (boleto.parcela_id && semJurosParc.has(boleto.parcela_id)),
+    )
+    .slice(0, limit);
+}
+
+async function reconsultarJurosDePagos(admin, userId, boletos, origem, deadline) {
+  const resultados = [];
+  for (const boleto of boletos) {
+    if (Date.now() > deadline) break;
+    try {
+      const r =
+        boleto.tipo_emissao === 'c6'
+          ? await consultarEBaixarBoletoC6(admin, userId, boleto, origem)
+          : await consultarEBaixarBoletoSicoob(admin, userId, boleto, origem);
+      resultados.push({ boletoId: boleto.id, origem, ...r });
+    } catch (e) {
+      await admin
+        .from('boletos_parcela_venda')
+        .update({ ultima_consulta_sicoob: new Date().toISOString() })
+        .eq('id', boleto.id);
+      resultados.push({ boletoId: boleto.id, origem, baixado: false, erro: e.message });
+      if (erroIpSicoob(e.message)) break;
+    }
+  }
+  return resultados;
 }
 
 async function sincronizarBoletosPendentesUsuario(admin, userId, limit = 8, opts = {}) {
@@ -1202,30 +1356,61 @@ async function sincronizarBoletosPendentesUsuario(admin, userId, limit = 8, opts
     }
   }
 
+  // C6 primeiro: a leitura do Sicoob não pode consumir o tempo e deixar o C6 sem baixa.
+  const filaC6 = await listarBoletosParaConsulta(admin, userId, limit, 'c6');
+  const consultadosC6 = await consultarFila(admin, userId, filaC6, 'POLLING_C6', deadline);
+  resultados.push(...consultadosC6);
+
+  const paginasHistorico = janelas > 1 ? 8 : 1;
+  let historicoEsgotado = false;
+  for (let pagina = 0; pagina < paginasHistorico; pagina += 1) {
+    if (Date.now() > deadline) break;
+    try {
+      const jurosHist = await completarJurosDasBaixasAnteriores(
+        admin,
+        userId,
+        rodada * paginasHistorico + pagina,
+        deadline,
+      );
+      resultados.push(...jurosHist.resultados);
+      historicoEsgotado = jurosHist.esgotado;
+      if (historicoEsgotado) break;
+    } catch (e) {
+      resultados.push({ boletoId: null, origem: 'juros_anterior', baixado: false, erro: e.message });
+      break;
+    }
+  }
+
+  try {
+    const atrasadosC6 = await listarPagosAtrasadosSemJuros(admin, userId, 'c6', 4);
+    resultados.push(...(await reconsultarJurosDePagos(admin, userId, atrasadosC6, 'JUROS_C6', deadline)));
+  } catch (e) {
+    resultados.push({ boletoId: null, origem: 'JUROS_C6', baixado: false, erro: e.message });
+  }
+
+  let ipBloqueado = false;
   try {
     const liquidacoes = await baixarLiquidacoesSicoob(admin, userId, rodada, janelas, deadline);
     resultados.push(...liquidacoes.resultados);
+    ipBloqueado = Boolean(liquidacoes.ipBloqueado);
   } catch (e) {
+    ipBloqueado = erroIpSicoob(e.message);
     resultados.push({ boletoId: null, origem: 'movimentacao', baixado: false, erro: e.message });
   }
 
-  const [filaSicoob, filaC6] = await Promise.all([
-    listarBoletosParaConsulta(admin, userId, limit, 'sicoob'),
-    listarBoletosParaConsulta(admin, userId, limit, 'c6'),
-  ]);
-  const boletos = montarLoteConsulta(filaSicoob, filaC6, limit);
-
-  for (const row of boletos) {
-    if (Date.now() > deadline) break;
+  let filaSicoob = [];
+  let consultadosSicoob = [];
+  if (!ipBloqueado) {
+    filaSicoob = await listarBoletosParaConsulta(admin, userId, limit, 'sicoob');
+    consultadosSicoob = await consultarFila(admin, userId, filaSicoob, 'POLLING', deadline);
+    resultados.push(...consultadosSicoob);
     try {
-      const r = await consultarEBaixarBoleto(admin, userId, row.id, 'POLLING');
-      resultados.push({ boletoId: row.id, ...r });
+      const atrasadosSicoob = await listarPagosAtrasadosSemJuros(admin, userId, 'sicoob', 4);
+      const reconsulta = await reconsultarJurosDePagos(admin, userId, atrasadosSicoob, 'JUROS_SICOOB', deadline);
+      resultados.push(...reconsulta);
+      if (reconsulta.some((item) => erroIpSicoob(item.erro))) ipBloqueado = true;
     } catch (e) {
-      await admin
-        .from('boletos_parcela_venda')
-        .update({ ultima_consulta_sicoob: new Date().toISOString() })
-        .eq('id', row.id);
-      resultados.push({ boletoId: row.id, baixado: false, erro: e.message });
+      resultados.push({ boletoId: null, origem: 'JUROS_SICOOB', baixado: false, erro: e.message });
     }
   }
 
@@ -1235,10 +1420,12 @@ async function sincronizarBoletosPendentesUsuario(admin, userId, limit = 8, opts
     consultados: consultadosBoleto,
     baixados,
     temMais:
-      rodada + janelas < 15 ||
-      consultadosBoleto < boletos.length ||
+      rodada + 1 < 20 ||
+      consultadosC6.length < filaC6.length ||
+      consultadosSicoob.length < filaSicoob.length ||
+      filaC6.length === limit ||
       filaSicoob.length === limit ||
-      filaC6.length === limit,
+      !historicoEsgotado,
     resultados,
   };
 }
