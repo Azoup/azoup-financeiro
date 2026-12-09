@@ -18,6 +18,7 @@ const {
   externalIdDoBoleto,
   extractC6DataPagamento,
   extractC6ValorPago,
+  getC6AccessToken,
   isC6BoletoLiquidado,
   listarBoletosC6Api,
   referenciasC6,
@@ -1501,6 +1502,28 @@ function periodoPagamentoC6(indice) {
   return { paymentDateFrom: inicio, paymentDateTo: fim };
 }
 
+function filaConsultaC6(abertos, emitenteId) {
+  const hoje = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
+  const comDono = abertos.some((boleto) => boleto.emitente_id);
+  const doEmitente = !emitenteId
+    ? comDono
+      ? abertos.filter((boleto) => !boleto.emitente_id)
+      : abertos
+    : abertos.filter((boleto) => boleto.emitente_id === emitenteId);
+  return doEmitente
+    .filter((boleto) => idC6Util(boleto.c6_boleto_id))
+    .sort((a, b) => {
+      const aVencido = String(a.data_vencimento || '9999-99-99').slice(0, 10) <= hoje ? 0 : 1;
+      const bVencido = String(b.data_vencimento || '9999-99-99').slice(0, 10) <= hoje ? 0 : 1;
+      if (aVencido !== bVencido) return aVencido - bVencido;
+      const aConsulta = a.ultima_consulta_sicoob || '';
+      const bConsulta = b.ultima_consulta_sicoob || '';
+      if (aConsulta < bConsulta) return -1;
+      if (aConsulta > bConsulta) return 1;
+      return 0;
+    });
+}
+
 async function buscarBoletoC6PelaReferencia(admin, externalId) {
   const ref = String(externalId || '').trim();
   if (!ref) return null;
@@ -1544,6 +1567,7 @@ async function baixarPagosListadosC6(admin, userId, pagina, deadline) {
     let creds = null;
     try {
       creds = await loadC6Credentials(admin, userId, emitenteId);
+      try {
       for (let page = 0; page < 8; page += 1) {
         if (Date.now() > deadline) {
           esgotado = false;
@@ -1582,6 +1606,56 @@ async function baixarPagosListadosC6(admin, userId, pagina, deadline) {
         if (total > 0) {
           if (atual + 1 >= total) break;
         } else if ((lista.recebidos ?? 0) < 100) break;
+      }
+      } catch (e) {
+        const msg = String(e.message || '');
+        if (!/id' is required|unexpected on path|Tempo esgotado/i.test(msg)) {
+          resultados.push({ boletoId: null, origem: 'LISTA_PAGA_C6', baixado: false, erro: e.message });
+        }
+      }
+
+      const token = await getC6AccessToken({
+        config: creds.config,
+        certPath: creds.certPath,
+        keyPath: creds.keyPath,
+      });
+      const fila = filaConsultaC6(abertos, emitenteId);
+      const lote = fila.slice(0, 20);
+      if (fila.length > lote.length) esgotado = false;
+      for (const boleto of lote) {
+        if (Date.now() > deadline) {
+          esgotado = false;
+          break;
+        }
+        if (quitados.has(boleto.id)) continue;
+        try {
+          const consulta = await consultarBoletoC6Api({
+            config: creds.config,
+            certPath: creds.certPath,
+            keyPath: creds.keyPath,
+            c6BoletoId: boleto.c6_boleto_id,
+            token,
+          });
+          await admin
+            .from('boletos_parcela_venda')
+            .update({ ultima_consulta_sicoob: new Date().toISOString() })
+            .eq('id', boleto.id);
+          if (!consulta.liquidado) continue;
+          quitados.add(boleto.id);
+          const baixa = await aplicarBaixaBoleto(admin, userId, boleto, {
+            dataPagamento: consulta.dataPagamento,
+            valorPago: consulta.valorPago ?? boleto.valor_documento,
+            origem: 'POLLING_C6',
+            payload: consulta.resultado,
+          });
+          resultados.push({ boletoId: boleto.id, origem: 'POLLING_C6', ...baixa });
+        } catch (e) {
+          await admin
+            .from('boletos_parcela_venda')
+            .update({ ultima_consulta_sicoob: new Date().toISOString() })
+            .eq('id', boleto.id);
+          resultados.push({ boletoId: boleto.id, origem: 'POLLING_C6', baixado: false, erro: e.message });
+        }
       }
     } catch (e) {
       resultados.push({ boletoId: null, origem: 'LISTA_PAGA_C6', baixado: false, erro: e.message });

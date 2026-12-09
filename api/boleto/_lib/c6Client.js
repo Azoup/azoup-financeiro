@@ -433,7 +433,12 @@ function isC6BoletoLiquidado(resultado) {
       if (!item || typeof item !== 'object') return false;
       const itemStatus = String(item.status ?? '').toLowerCase();
       if (itemStatus.includes('cancel') || itemStatus.includes('fail')) return false;
-      return statusPagoC6(itemStatus) || Boolean(item.payment_date || item.paid_at);
+      const valor = Number(item.amount ?? item.paid_amount);
+      return (
+        statusPagoC6(itemStatus) ||
+        Boolean(item.payment_date || item.paid_at || item.date || item.credit_date) ||
+        (Number.isFinite(valor) && valor > 0)
+      );
     })
   );
 }
@@ -584,9 +589,16 @@ function normalizarSlipListaC6(item) {
   };
 }
 
+function listaC6Inexistente(res) {
+  if (res.status === 404 || res.status === 405) return true;
+  const texto = `${JSON.stringify(res.json ?? '')} ${res.raw ?? ''}`;
+  return /id' is required|parameter 'id'|unexpected on path/i.test(texto);
+}
+
 /**
- * Lista boletos pagos. O C6 entrega isso em /v2/bank_slips com status=PAID
- * e o período payment_date_from/to. A página começa em 0. O corpo vem em content.
+ * Lista boletos pagos do Bolepix (/v2/bank_slips). O boleto comum (/v1) não tem
+ * essa lista: o banco responde que o id é obrigatório. Nesse caso a chamada
+ * devolve suportado:false, sem erro, e a baixa segue pela consulta de cada id.
  */
 async function listarBoletosC6Api({
   config,
@@ -613,54 +625,46 @@ async function listarBoletosC6Api({
     'partner-software-version': '1.0.0',
   };
   const base = apiBaseUrl(config.ambiente);
-  const porId = new Map();
-  let suportado = false;
-  let totalPages = 0;
-  let pageNum = Number(page) || 0;
-  let ultimoErro = null;
-  for (const versao of ['v2', 'v1']) {
-    const res = await httpsRequest(`${base}/${versao}/bank_slips?${qs}`, {
-      method: 'GET',
-      headers,
-      agent,
-    });
-    if (res.status === 404 || res.status === 405) continue;
-    if (res.status < 200 || res.status >= 300) {
-      const msg =
-        res.json?.message ??
-        res.json?.detail ??
-        res.json?.title ??
-        res.raw ??
-        `Lista C6 ${versao} falhou (${res.status}).`;
-      const err = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
-      err.status = res.status;
-      ultimoErro = err;
-      continue;
-    }
-    suportado = true;
-    const json = res.json ?? {};
-    totalPages = Math.max(totalPages, Number(json.total_pages ?? json.totalPages ?? 0) || 0);
-    pageNum = Number(json.page ?? page) || 0;
-    for (const item of listaBankSlipsC6(json).map(normalizarSlipListaC6)) {
-      const chave = String(item?.id || item?.external_reference_id || item?.bar_code || '').trim();
-      if (!chave || porId.has(chave)) continue;
-      porId.set(chave, item);
-    }
+  const res = await httpsRequest(`${base}/v2/bank_slips?${qs}`, {
+    method: 'GET',
+    headers,
+    agent,
+  });
+  if (listaC6Inexistente(res)) {
+    return { itens: [], suportado: false, recebidos: 0, totalPages: 0, page: 0 };
   }
-  if (!suportado && ultimoErro) throw ultimoErro;
-  const itens = [...porId.values()];
+  if (res.status < 200 || res.status >= 300) {
+    const msg =
+      res.json?.message ??
+      res.json?.detail ??
+      res.json?.title ??
+      res.raw ??
+      `Lista C6 falhou (${res.status}).`;
+    const err = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
+    err.status = res.status;
+    throw err;
+  }
+  const json = res.json ?? {};
+  const itens = [];
+  const vistos = new Set();
+  for (const item of listaBankSlipsC6(json).map(normalizarSlipListaC6)) {
+    const chave = String(item?.id || item?.external_reference_id || item?.bar_code || '').trim();
+    if (!chave || vistos.has(chave)) continue;
+    vistos.add(chave);
+    itens.push(item);
+  }
   return {
     itens,
-    suportado,
+    suportado: true,
     recebidos: itens.length,
-    totalPages,
-    page: pageNum,
+    totalPages: Number(json.total_pages ?? json.totalPages ?? 0) || 0,
+    page: Number(json.page ?? page) || 0,
   };
 }
 
-async function consultarBoletoC6Api({ config, certPath, keyPath, c6BoletoId }) {
+async function consultarBoletoC6Api({ config, certPath, keyPath, c6BoletoId, token: tokenPronto }) {
   if (!c6BoletoId) throw new Error('Boleto sem ID C6 para consulta.');
-  const token = await getC6AccessToken({ config, certPath, keyPath });
+  const token = tokenPronto || (await getC6AccessToken({ config, certPath, keyPath }));
   const agent = createMtlsAgent(certPath, keyPath);
 
   const res = await httpsRequest(`${apiBaseUrl(config.ambiente)}/v1/bank_slips/${c6BoletoId}`, {
