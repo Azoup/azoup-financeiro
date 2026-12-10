@@ -1044,6 +1044,26 @@ function janelaLiquidacao(indice) {
   return { dataInicial: inicio, dataFinal: fim };
 }
 
+/** Os dois últimos dias já fechados. Em 10/12, 08/12 e 09/12, sem incluir hoje. */
+function janelaDiasFechados() {
+  const fim = somarDiasIso(hojeIsoBrasil(), -1);
+  const inicio = somarDiasIso(fim, -1);
+  return { dataInicial: inicio, dataFinal: fim };
+}
+
+function janelasDaConsulta(indiceInicial, quantidade) {
+  const lista = [];
+  for (let i = 0; i < quantidade; i += 1) lista.push(janelaLiquidacao(indiceInicial + i));
+  if (indiceInicial === 0) {
+    const fechada = janelaDiasFechados();
+    const jaTem = lista.some(
+      (janela) => janela.dataInicial === fechada.dataInicial && janela.dataFinal === fechada.dataFinal,
+    );
+    if (!jaTem) lista.unshift(fechada);
+  }
+  return lista;
+}
+
 function chaveNossoNumero(valor) {
   const bruto = String(valor ?? '').trim();
   const parte = bruto.includes('-') ? bruto.split('-')[0] : bruto;
@@ -1119,30 +1139,89 @@ async function listarSicoobPorStatus(admin, userId, status) {
   return rows;
 }
 
-async function baixarLiquidacoesSicoob(admin, userId, rodada, janelas, deadline) {
+async function mapasSicoob(admin, userId) {
+  const [abertos, pagos] = await Promise.all([
+    listarSicoobPorStatus(admin, userId, 'registrado'),
+    listarSicoobPorStatus(admin, userId, 'pago'),
+  ]);
+  const porNumero = new Map();
+  const porSeu = new Map();
+  for (const boleto of [...pagos, ...abertos]) {
+    for (const chave of chavesNossoNumero(boleto.nosso_numero_banco)) porNumero.set(chave, boleto);
+    for (const origem of [boleto.sicoob_seu_numero, boleto.numero_documento]) {
+      const seu = chaveSeuNumero(origem);
+      if (seu) porSeu.set(seu, boleto);
+    }
+  }
+  return { porNumero, porSeu };
+}
+
+async function aplicarArquivoLiquidacao(admin, userId, creds, codigo, idArquivo, mapas) {
+  const base64 = await baixarArquivoMovimentacaoSicoobApi({
+    config: creds.config,
+    certPath: creds.certPath,
+    senha: creds.senha,
+    codigoSolicitacao: codigo,
+    idArquivo,
+  });
+  const aplicados = [];
+  for (const titulo of titulosDaLiquidacao(base64)) {
+    const boleto =
+      chavesNossoNumero(titulo.numeroTitulo)
+        .map((chave) => mapas.porNumero.get(chave))
+        .find(Boolean) || mapas.porSeu.get(chaveSeuNumero(titulo.seuNumero));
+    if (!boleto) continue;
+    const dataPagamento = String(titulo.dataLiquidacao || titulo.dataMovimentoLiquidacao || hojeIsoBrasil()).slice(0, 10);
+    const valorPago = valorPagoPeloCliente(titulo, boleto.valor_documento);
+    const baixa = await aplicarBaixaBoleto(admin, userId, boleto, {
+      dataPagamento,
+      valorPago: valorPago > 0 ? valorPago : boleto.valor_documento,
+      origem: 'LIQUIDACAO_SICOOB',
+      payload: titulo,
+    });
+    for (const chave of chavesNossoNumero(boleto.nosso_numero_banco)) mapas.porNumero.delete(chave);
+    const seuBoleto = chaveSeuNumero(boleto.sicoob_seu_numero || boleto.numero_documento);
+    if (seuBoleto) mapas.porSeu.delete(seuBoleto);
+    aplicados.push({ boletoId: boleto.id, origem: 'movimentacao', ...baixa });
+  }
+  return aplicados;
+}
+
+async function arquivosDaSolicitacao(creds, codigo, deadline) {
+  let arquivos = [];
+  for (let tentativa = 0; tentativa < 8; tentativa += 1) {
+    if (Date.now() > deadline - 2000) break;
+    if (tentativa > 0) await esperar(1000);
+    const consulta = await consultarSolicitacaoMovimentacaoSicoobApi({
+      config: creds.config,
+      certPath: creds.certPath,
+      senha: creds.senha,
+      codigoSolicitacao: codigo,
+    });
+    if (consulta.pronto && consulta.idArquivos?.length) {
+      arquivos = consulta.idArquivos;
+      break;
+    }
+  }
+  return arquivos;
+}
+
+async function baixarLiquidacoesSicoob(admin, userId, indiceInicial, janelas, deadline) {
   const creds = await loadSicoobCredentials(admin, userId);
-  if (!creds) return { baixados: 0, resultados: [] };
+  if (!creds) return { baixados: 0, resultados: [], pendentes: [], processadas: 0 };
 
   const resultados = [];
+  const falhas = [];
+  const pendentes = [];
   let baixados = 0;
+  let processadas = 0;
+  let ipBloqueado = false;
   try {
-    const [abertos, pagos] = await Promise.all([
-      listarSicoobPorStatus(admin, userId, 'registrado'),
-      listarSicoobPorStatus(admin, userId, 'pago'),
-    ]);
-    const porNumero = new Map();
-    const porSeu = new Map();
-    for (const boleto of [...pagos, ...abertos]) {
-      for (const chave of chavesNossoNumero(boleto.nosso_numero_banco)) porNumero.set(chave, boleto);
-      for (const origem of [boleto.sicoob_seu_numero, boleto.numero_documento]) {
-        const seu = chaveSeuNumero(origem);
-        if (seu) porSeu.set(seu, boleto);
-      }
-    }
-
-    for (let i = 0; i < janelas; i += 1) {
-      if (Date.now() > deadline) break;
-      const janela = janelaLiquidacao(rodada + i);
+    const mapas = await mapasSicoob(admin, userId);
+    const pedidos = [];
+    for (const janela of janelasDaConsulta(indiceInicial, janelas)) {
+      if (Date.now() > deadline || ipBloqueado) break;
+      processadas += 1;
       try {
         const codigo = await solicitarMovimentacaoSicoobApi({
           config: creds.config,
@@ -1152,69 +1231,105 @@ async function baixarLiquidacoesSicoob(admin, userId, rodada, janelas, deadline)
           dataInicial: janela.dataInicial,
           dataFinal: janela.dataFinal,
         });
-        let arquivos = [];
-        for (let tentativa = 0; tentativa < 10; tentativa += 1) {
-          if (Date.now() > deadline - 3000) break;
-          if (tentativa > 0) await esperar(1500);
-          const consulta = await consultarSolicitacaoMovimentacaoSicoobApi({
-            config: creds.config,
-            certPath: creds.certPath,
-            senha: creds.senha,
-            codigoSolicitacao: codigo,
-          });
-          if (consulta.pronto && consulta.idArquivos?.length) {
-            arquivos = consulta.idArquivos;
-            break;
-          }
-        }
-        for (const idArquivo of arquivos) {
-          if (Date.now() > deadline) break;
-          const base64 = await baixarArquivoMovimentacaoSicoobApi({
-            config: creds.config,
-            certPath: creds.certPath,
-            senha: creds.senha,
-            codigoSolicitacao: codigo,
-            idArquivo,
-          });
-          for (const titulo of titulosDaLiquidacao(base64)) {
-            const boleto =
-              chavesNossoNumero(titulo.numeroTitulo)
-                .map((chave) => porNumero.get(chave))
-                .find(Boolean) || porSeu.get(chaveSeuNumero(titulo.seuNumero));
-            if (!boleto) continue;
-            const dataPagamento = String(titulo.dataLiquidacao || titulo.dataMovimentoLiquidacao || hojeIsoBrasil()).slice(0, 10);
-            const valorPago = valorPagoPeloCliente(titulo, boleto.valor_documento);
-            const baixa = await aplicarBaixaBoleto(admin, userId, boleto, {
-              dataPagamento,
-              valorPago: valorPago > 0 ? valorPago : boleto.valor_documento,
-              origem: 'LIQUIDACAO_SICOOB',
-              payload: titulo,
-            });
-            for (const chave of chavesNossoNumero(boleto.nosso_numero_banco)) porNumero.delete(chave);
-            const seuBoleto = chaveSeuNumero(boleto.sicoob_seu_numero || boleto.numero_documento);
-            if (seuBoleto) porSeu.delete(seuBoleto);
-            resultados.push({ boletoId: boleto.id, origem: 'movimentacao', ...baixa });
-            if (baixa.baixado) baixados += 1;
-          }
-        }
+        pedidos.push({ janela, codigo });
       } catch (e) {
-        resultados.push({
+        if (erroIpSicoob(e.message)) ipBloqueado = true;
+        falhas.push({
           boletoId: null,
           origem: 'movimentacao',
           baixado: false,
           erro: e.message,
           periodo: `${janela.dataInicial} a ${janela.dataFinal}`,
         });
-        break;
+      }
+    }
+
+    for (const pedido of pedidos) {
+      if (Date.now() > deadline) {
+        pendentes.push(pedido);
+        continue;
+      }
+      try {
+        const arquivos = await arquivosDaSolicitacao(creds, pedido.codigo, deadline);
+        if (!arquivos.length) {
+          pendentes.push(pedido);
+          continue;
+        }
+        for (const idArquivo of arquivos) {
+          if (Date.now() > deadline) break;
+          const aplicados = await aplicarArquivoLiquidacao(
+            admin,
+            userId,
+            creds,
+            pedido.codigo,
+            idArquivo,
+            mapas,
+          );
+          resultados.push(...aplicados);
+          baixados += aplicados.filter((item) => item.baixado).length;
+        }
+      } catch (e) {
+        if (erroIpSicoob(e.message)) ipBloqueado = true;
+        falhas.push({
+          boletoId: null,
+          origem: 'movimentacao',
+          baixado: false,
+          erro: e.message,
+          periodo: `${pedido.janela.dataInicial} a ${pedido.janela.dataFinal}`,
+        });
+        if (ipBloqueado) break;
       }
     }
   } finally {
     cleanupCert(creds.certPath);
   }
 
-  const ipBloqueado = resultados.some((item) =>
-    /IPs autorizados|bloqueou o IP/i.test(String(item.erro ?? '')),
-  );
+  const semBaixa = resultados.every((item) => !item.baixado);
+  if (ipBloqueado || (semBaixa && pendentes.length === 0)) {
+    resultados.push(...falhas);
+  }
+  return { baixados, resultados, ipBloqueado, pendentes, processadas };
+}
+
+async function baixarLiquidacoesPendentesSicoob(admin, userId, pendentes, deadline) {
+  if (!pendentes?.length) return { baixados: 0, resultados: [], ipBloqueado: false };
+  const creds = await loadSicoobCredentials(admin, userId);
+  if (!creds) return { baixados: 0, resultados: [], ipBloqueado: false };
+  const resultados = [];
+  let baixados = 0;
+  let ipBloqueado = false;
+  try {
+    const mapas = await mapasSicoob(admin, userId);
+    for (const pedido of pendentes) {
+      if (Date.now() > deadline || ipBloqueado) break;
+      try {
+        const arquivos = await arquivosDaSolicitacao(creds, pedido.codigo, deadline);
+        for (const idArquivo of arquivos) {
+          const aplicados = await aplicarArquivoLiquidacao(
+            admin,
+            userId,
+            creds,
+            pedido.codigo,
+            idArquivo,
+            mapas,
+          );
+          resultados.push(...aplicados);
+          baixados += aplicados.filter((item) => item.baixado).length;
+        }
+      } catch (e) {
+        if (erroIpSicoob(e.message)) ipBloqueado = true;
+        resultados.push({
+          boletoId: null,
+          origem: 'movimentacao',
+          baixado: false,
+          erro: e.message,
+          periodo: `${pedido.janela.dataInicial} a ${pedido.janela.dataFinal}`,
+        });
+      }
+    }
+  } finally {
+    cleanupCert(creds.certPath);
+  }
   return { baixados, resultados, ipBloqueado };
 }
 
@@ -1681,6 +1796,25 @@ async function sincronizarBoletosPendentesUsuario(admin, userId, limit = 8, opts
   const inicio = Date.now();
   const deadline = inicio + 45000;
   const resultados = [];
+  let ipBloqueado = false;
+  let pendentesSicoob = [];
+  const blocosSicoob = rodada === 0 ? Math.max(janelas, 2) : janelas;
+  const indiceSicoob = rodada === 0 ? 0 : Math.max(janelas, 2) + (rodada - 1) * janelas;
+  try {
+    const liquidacoes = await baixarLiquidacoesSicoob(
+      admin,
+      userId,
+      indiceSicoob,
+      blocosSicoob,
+      Math.min(deadline, inicio + 18000),
+    );
+    resultados.push(...liquidacoes.resultados);
+    ipBloqueado = Boolean(liquidacoes.ipBloqueado);
+    pendentesSicoob = liquidacoes.pendentes ?? [];
+  } catch (e) {
+    ipBloqueado = erroIpSicoob(e.message);
+    resultados.push({ boletoId: null, origem: 'movimentacao', baixado: false, erro: e.message });
+  }
 
   if (rodada === 0) {
     try {
@@ -1690,8 +1824,7 @@ async function sincronizarBoletosPendentesUsuario(admin, userId, limit = 8, opts
     }
   }
 
-  // C6 primeiro: a lista de pagos do banco baixa todos de uma vez.
-  // A consulta individual fica como reserva, e quem não tem id não trava a fila.
+  // A leitura do Sicoob já rodou. A baixa do C6 segue por boleto.
   const paginasPagas = janelas > 1 ? 3 : 1;
   let listaPagaEsgotada = false;
   for (let pagina = 0; pagina < paginasPagas; pagina += 1) {
@@ -1707,7 +1840,6 @@ async function sincronizarBoletosPendentesUsuario(admin, userId, limit = 8, opts
     }
   }
 
-  // C6 primeiro: a leitura do Sicoob não pode consumir o tempo e deixar o C6 sem baixa.
   // Quem já tem id do banco vem na frente. Sem id fica no fim, para não travar a fila.
   const [filaC6, filaC6SemId] = await Promise.all([
     listarBoletosParaConsulta(admin, userId, limit, 'c6'),
@@ -1749,14 +1881,15 @@ async function sincronizarBoletosPendentesUsuario(admin, userId, limit = 8, opts
     resultados.push({ boletoId: null, origem: 'JUROS_C6', baixado: false, erro: e.message });
   }
 
-  let ipBloqueado = false;
-  try {
-    const liquidacoes = await baixarLiquidacoesSicoob(admin, userId, rodada, janelas, deadline);
-    resultados.push(...liquidacoes.resultados);
-    ipBloqueado = Boolean(liquidacoes.ipBloqueado);
-  } catch (e) {
-    ipBloqueado = erroIpSicoob(e.message);
-    resultados.push({ boletoId: null, origem: 'movimentacao', baixado: false, erro: e.message });
+  if (!ipBloqueado && pendentesSicoob.length && Date.now() < deadline) {
+    try {
+      const resto = await baixarLiquidacoesPendentesSicoob(admin, userId, pendentesSicoob, deadline);
+      resultados.push(...resto.resultados);
+      if (resto.ipBloqueado) ipBloqueado = true;
+    } catch (e) {
+      ipBloqueado = erroIpSicoob(e.message);
+      resultados.push({ boletoId: null, origem: 'movimentacao', baixado: false, erro: e.message });
+    }
   }
 
   let filaSicoob = [];
