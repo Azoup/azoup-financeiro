@@ -388,13 +388,7 @@ async function baixarBoletoSicoobApi({ config, certPath, senha, nossoNumero }) {
   });
 
   if (res.status < 200 || res.status >= 300) {
-    const msg =
-      res.json?.mensagens?.map((m) => m.mensagem).join(' · ') ??
-      res.json?.message ??
-      res.json?.error_description ??
-      res.raw ??
-      `Sicoob rejeitou a baixa do boleto (${res.status}).`;
-    throw new Error(msg);
+    throw await erroRespostaSicoobAsync(res, `Sicoob rejeitou a baixa do boleto (${res.status}).`);
   }
 
   return { success: true, status: res.status, raw: res.json ?? res.raw };
@@ -433,13 +427,7 @@ async function alterarBoletoSicoobApi({ config, certPath, senha, nossoNumero, ob
     agent,
   });
   if (res.status < 200 || res.status >= 300) {
-    const msg =
-      res.json?.mensagens?.map((m) => m.mensagem).join(' · ') ??
-      res.json?.message ??
-      res.json?.error_description ??
-      res.raw ??
-      `Sicoob rejeitou a alteração do boleto (${res.status}).`;
-    throw new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
+    throw await erroRespostaSicoobAsync(res, `Sicoob rejeitou a alteração do boleto (${res.status}).`);
   }
   return { success: true, status: res.status, raw: res.json ?? res.raw };
 }
