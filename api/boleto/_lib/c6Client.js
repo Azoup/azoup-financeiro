@@ -550,6 +550,8 @@ async function consultarBoletoC6PorExternalId({ config, certPath, keyPath, exter
       method: 'GET',
       headers: {
         Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
         'partner-software-name': 'SistemaJessica',
         'partner-software-version': '1.0.0',
       },
@@ -589,10 +591,24 @@ function normalizarSlipListaC6(item) {
   };
 }
 
+function textosErroC6(res) {
+  const j = res.json && typeof res.json === 'object' && !Array.isArray(res.json) ? res.json : {};
+  return [j.detail, j.message, j.title, j.error_description, typeof j.error === 'string' ? j.error : '', res.raw]
+    .filter((p) => typeof p === 'string' && p.trim())
+    .map((p) => p.trim());
+}
+
 function listaC6Inexistente(res) {
   if (res.status === 404 || res.status === 405) return true;
   const texto = `${JSON.stringify(res.json ?? '')} ${res.raw ?? ''}`;
-  return /id' is required|parameter 'id'|unexpected on path/i.test(texto);
+  if (/id' is required|parameter 'id'|unexpected on path/i.test(texto)) return true;
+  // Gateway do C6, quando o aplicativo não tem a lista v2: só essa frase.
+  const j = res.json && typeof res.json === 'object' && !Array.isArray(res.json) ? res.json : {};
+  const campos = [j.detail, j.message, j.title, j.error_description, typeof j.error === 'string' ? j.error : '']
+    .filter((p) => typeof p === 'string' && p.trim())
+    .map((p) => p.trim());
+  if (campos.length > 0 && campos.every((p) => /^consulte a documenta(?:cao|ção)\.?$/i.test(p))) return true;
+  return /^consulte a documenta(?:cao|ção)\.?$/i.test(String(res.raw || '').trim());
 }
 
 /**
@@ -606,7 +622,7 @@ async function listarBoletosC6Api({
   keyPath,
   status = 'PAID',
   page = 0,
-  size = 100,
+  size = 20,
   paymentDateFrom,
   paymentDateTo,
 }) {
@@ -621,6 +637,8 @@ async function listarBoletosC6Api({
   if (paymentDateTo) qs.set('payment_date_to', paymentDateTo);
   const headers = {
     Authorization: `Bearer ${token}`,
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
     'partner-software-name': 'SistemaJessica',
     'partner-software-version': '1.0.0',
   };
@@ -634,12 +652,8 @@ async function listarBoletosC6Api({
     return { itens: [], suportado: false, recebidos: 0, totalPages: 0, page: 0 };
   }
   if (res.status < 200 || res.status >= 300) {
-    const msg =
-      res.json?.message ??
-      res.json?.detail ??
-      res.json?.title ??
-      res.raw ??
-      `Lista C6 falhou (${res.status}).`;
+    const especifico = textosErroC6(res).find((p) => !/^consulte a documenta/i.test(p));
+    const msg = especifico || textosErroC6(res)[0] || `Lista C6 falhou (${res.status}).`;
     const err = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
     err.status = res.status;
     throw err;
@@ -667,10 +681,12 @@ async function consultarBoletoC6Api({ config, certPath, keyPath, c6BoletoId, tok
   const token = tokenPronto || (await getC6AccessToken({ config, certPath, keyPath }));
   const agent = createMtlsAgent(certPath, keyPath);
 
-  const res = await httpsRequest(`${apiBaseUrl(config.ambiente)}/v1/bank_slips/${c6BoletoId}`, {
+  const res = await httpsRequest(`${apiBaseUrl(config.ambiente)}/v1/bank_slips/${encodeURIComponent(c6BoletoId)}`, {
     method: 'GET',
     headers: {
       Authorization: `Bearer ${token}`,
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
       'partner-software-name': 'SistemaJessica',
       'partner-software-version': '1.0.0',
     },
@@ -678,8 +694,8 @@ async function consultarBoletoC6Api({ config, certPath, keyPath, c6BoletoId, tok
   });
 
   if (res.status < 200 || res.status >= 300) {
-    const msg =
-      res.json?.message ?? res.raw ?? `Consulta C6 falhou (${res.status}).`;
+    const especifico = textosErroC6(res).find((p) => p !== res.raw && !/^consulte a documenta/i.test(p));
+    const msg = especifico || textosErroC6(res).find((p) => p !== res.raw) || `Consulta C6 falhou (${res.status}).`;
     throw new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
   }
 
@@ -1012,6 +1028,7 @@ module.exports = {
   getC6AccessToken,
   isC6BoletoLiquidado,
   referenciasC6,
+  listaC6Inexistente,
   listarBoletosC6Api,
   listarRecebiveisC6Api,
   listarTransacoesC6Api,

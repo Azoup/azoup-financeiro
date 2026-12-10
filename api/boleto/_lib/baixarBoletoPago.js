@@ -1579,7 +1579,7 @@ async function baixarPagosListadosC6(admin, userId, pagina, deadline) {
           keyPath: creds.keyPath,
           status: 'PAID',
           page,
-          size: 100,
+          size: 20,
           paymentDateFrom: periodo.paymentDateFrom,
           paymentDateTo: periodo.paymentDateTo,
         });
@@ -1605,11 +1605,11 @@ async function baixarPagosListadosC6(admin, userId, pagina, deadline) {
         const atual = Number(lista.page ?? page) || 0;
         if (total > 0) {
           if (atual + 1 >= total) break;
-        } else if ((lista.recebidos ?? 0) < 100) break;
+        } else if ((lista.recebidos ?? 0) < 20) break;
       }
       } catch (e) {
         const msg = String(e.message || '');
-        if (!/id' is required|unexpected on path|Tempo esgotado/i.test(msg)) {
+        if (!/id' is required|unexpected on path|Tempo esgotado|consulte a documenta/i.test(msg)) {
           resultados.push({ boletoId: null, origem: 'LISTA_PAGA_C6', baixado: false, erro: e.message });
         }
       }
