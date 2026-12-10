@@ -1609,7 +1609,7 @@ async function baixarPagosListadosC6(admin, userId, pagina, deadline) {
       }
       } catch (e) {
         const msg = String(e.message || '');
-        if (!/id' is required|unexpected on path|Tempo esgotado|consulte a documenta/i.test(msg)) {
+        if (!/id' is required|unexpected on path|Tempo esgotado|consulte a documenta|acesso negado/i.test(msg)) {
           resultados.push({ boletoId: null, origem: 'LISTA_PAGA_C6', baixado: false, erro: e.message });
         }
       }

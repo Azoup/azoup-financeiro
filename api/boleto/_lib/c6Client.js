@@ -598,17 +598,21 @@ function textosErroC6(res) {
     .map((p) => p.trim());
 }
 
+function avisoGenericoListaC6(texto) {
+  return /^(?:consulte a documenta(?:cao|ção)|acesso negado)\.?$/i.test(String(texto || '').trim());
+}
+
 function listaC6Inexistente(res) {
-  if (res.status === 404 || res.status === 405) return true;
+  if (res.status === 404 || res.status === 405 || res.status === 403) return true;
   const texto = `${JSON.stringify(res.json ?? '')} ${res.raw ?? ''}`;
   if (/id' is required|parameter 'id'|unexpected on path/i.test(texto)) return true;
-  // Gateway do C6, quando o aplicativo não tem a lista v2: só essa frase.
+  // Gateway do C6, quando o aplicativo não tem a lista v2.
   const j = res.json && typeof res.json === 'object' && !Array.isArray(res.json) ? res.json : {};
   const campos = [j.detail, j.message, j.title, j.error_description, typeof j.error === 'string' ? j.error : '']
     .filter((p) => typeof p === 'string' && p.trim())
     .map((p) => p.trim());
-  if (campos.length > 0 && campos.every((p) => /^consulte a documenta(?:cao|ção)\.?$/i.test(p))) return true;
-  return /^consulte a documenta(?:cao|ção)\.?$/i.test(String(res.raw || '').trim());
+  if (campos.length > 0 && campos.every((p) => avisoGenericoListaC6(p))) return true;
+  return avisoGenericoListaC6(res.raw);
 }
 
 /**
