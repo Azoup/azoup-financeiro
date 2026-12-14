@@ -24,6 +24,7 @@ const {
   referenciasC6,
 } = require('./c6Client');
 const { loadC6Credentials, loadC6CredentialsForBoleto } = require('./c6Credentials');
+const { conciliarArquivoSicoob } = require('./conciliarArquivoSicoob');
 
 function reaisParaCentavos(n) {
   return Math.round(Number(n) * 100);
@@ -1800,6 +1801,22 @@ async function sincronizarBoletosPendentesUsuario(admin, userId, limit = 8, opts
   let pendentesSicoob = [];
   const blocosSicoob = rodada === 0 ? Math.max(janelas, 2) : janelas;
   const indiceSicoob = rodada === 0 ? 0 : Math.max(janelas, 2) + (rodada - 1) * janelas;
+  if (rodada === 0) {
+    try {
+      const arquivo = await conciliarArquivoSicoob(admin, userId, aplicarBaixaBoleto);
+      if (arquivo.resultados.length) resultados.push(...arquivo.resultados);
+      if (arquivo.executado) {
+        return {
+          consultados: arquivo.resultados.filter((r) => r.boletoId).length,
+          baixados: resultados.filter((r) => r.baixado).length,
+          temMais: true,
+          resultados,
+        };
+      }
+    } catch (e) {
+      resultados.push({ boletoId: null, origem: 'arquivo', baixado: false, erro: e.message });
+    }
+  }
   try {
     const liquidacoes = await baixarLiquidacoesSicoob(
       admin,
