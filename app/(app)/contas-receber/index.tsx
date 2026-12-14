@@ -322,7 +322,12 @@ export default function ContasReceberScreen() {
         let pagos = 0;
         try {
           for (let i = 0; i < 20 && ativo; i += 1) {
-            const r = await sincronizarBoletosPendentes(i);
+            let r: Awaited<ReturnType<typeof sincronizarBoletosPendentes>>;
+            try {
+              r = await sincronizarBoletosPendentes(i);
+            } catch {
+              continue;
+            }
             pagos += r.baixados;
             if (i === 0) {
               const movErro = (r.resultados ?? []).find((item) => item.origem === 'movimentacao' && item.erro);
