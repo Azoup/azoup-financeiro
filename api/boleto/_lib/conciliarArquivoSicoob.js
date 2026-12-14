@@ -1,7 +1,6 @@
 const liquidacoes = require('./liquidacoesSicoob20261214.json');
 
-const MARCA = 'CONCILIACAO_CSV_20261214_V2';
-const LOTE = 8;
+const MARCA = 'CONCILIACAO_CSV_20261214_V3';
 
 function chaveSeuNumero(valor) {
   return String(valor ?? '').trim().toUpperCase().slice(0, 15);
@@ -17,10 +16,24 @@ function seuIgual(boleto, item) {
   return [boleto.sicoob_seu_numero, boleto.numero_documento].some((valor) => chaveSeuNumero(valor) === alvo);
 }
 
+function nossoBase(valor) {
+  const bruto = String(valor ?? '').trim();
+  const parte = bruto.includes('-') ? bruto.split('-')[0] : bruto;
+  return parte.replace(/\D/g, '').replace(/^0+/, '');
+}
+
 function nossoIgual(boleto, item) {
   const armazenado = digitos(boleto.nosso_numero_banco);
   const completo = digitos(item.nosso);
   return Boolean(armazenado && completo && armazenado === completo);
+}
+
+function poolNosso(boletos, item) {
+  const exatos = boletos.filter((boleto) => nossoIgual(boleto, item));
+  if (exatos.length) return exatos;
+  const base = nossoBase(item.nosso);
+  if (!base) return [];
+  return boletos.filter((boleto) => nossoBase(boleto.nosso_numero_banco) === base || digitos(boleto.nosso_numero_banco) === base);
 }
 
 function valorConfere(boleto, item) {
@@ -44,10 +57,6 @@ function classificarLiquidacoes(itens, boletos) {
     const porSeu = boletos.filter((boleto) => seuIgual(boleto, item));
     let escolhido = null;
     if (porSeu.length === 1) {
-      if (!valorConfere(porSeu[0], item)) {
-        valorDiferente.push(item);
-        continue;
-      }
       escolhido = porSeu[0];
     } else if (porSeu.length > 1) {
       const finos = porSeu.filter((boleto) => nossoIgual(boleto, item) && valorConfere(boleto, item));
@@ -59,12 +68,13 @@ function classificarLiquidacoes(itens, boletos) {
         continue;
       }
     } else {
-      const porNosso = boletos.filter((boleto) => nossoIgual(boleto, item) && valorConfere(boleto, item));
-      if (porNosso.length === 1) escolhido = porNosso[0];
-      else if (porNosso.length > 1) {
+      const pool = poolNosso(boletos, item);
+      const comValor = pool.filter((boleto) => valorConfere(boleto, item));
+      if (comValor.length === 1) escolhido = comValor[0];
+      else if (pool.length > 1) {
         ambiguos.push(item);
         continue;
-      } else if (boletos.some((boleto) => nossoIgual(boleto, item))) {
+      } else if (pool.length === 1) {
         valorDiferente.push(item);
         continue;
       } else {
@@ -148,6 +158,7 @@ async function conciliarArquivoSicoob(admin, userId, aplicarBaixaBoleto) {
   const marca = marcas?.[0];
   if (marca?.payload_resposta?.concluido) return { executado: false, pendente: false, resultados: [] };
 
+  const limite = Date.now() + 38000;
   const boletos = await listarBoletosSicoob(admin, userId);
   const classificacao = classificarLiquidacoes(liquidacoes, boletos);
   const pulados = new Set(marca?.payload_resposta?.pulados ?? []);
@@ -156,11 +167,14 @@ async function conciliarArquivoSicoob(admin, userId, aplicarBaixaBoleto) {
   const ajustarData = classificacao.casados.filter(
     (par) => par.boleto.status_registro === 'pago' && !par.boleto.data_liquidacao_sicoob && !pulados.has(par.boleto.id),
   );
-  const lote = [...abertos, ...ajustarData].slice(0, LOTE);
+  const fila = [...abertos, ...ajustarData];
   const resultados = [];
   let erros = 0;
+  let processados = 0;
 
-  for (const par of lote) {
+  for (const par of fila) {
+    if (processados > 0 && Date.now() > limite) break;
+    processados += 1;
     const { item, boleto } = par;
     if (boleto.status_registro === 'pago') {
       const { error } = await admin
@@ -168,7 +182,9 @@ async function conciliarArquivoSicoob(admin, userId, aplicarBaixaBoleto) {
         .update({ data_liquidacao_sicoob: item.data })
         .eq('id', boleto.id);
       if (error) {
-        erros += 1;
+        falhas[boleto.id] = (falhas[boleto.id] ?? 0) + 1;
+        if (falhas[boleto.id] >= 3) pulados.add(boleto.id);
+        else erros += 1;
         resultados.push({ boletoId: boleto.id, origem: 'arquivo', baixado: false, erro: error.message });
       } else {
         pulados.add(boleto.id);
@@ -228,7 +244,7 @@ async function conciliarArquivoSicoob(admin, userId, aplicarBaixaBoleto) {
   const boletoId = classificacao.casados[0]?.boleto.id ?? boletos[0]?.id;
   if (boletoId) await gravarMarca(admin, userId, boletoId, marca?.id, resumo);
 
-  return { executado: lote.length > 0 || concluido, pendente: !concluido, resultados };
+  return { executado: processados > 0 || concluido, pendente: !concluido, resultados };
 }
 
 module.exports = { conciliarArquivoSicoob, classificarLiquidacoes };
