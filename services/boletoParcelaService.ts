@@ -1828,6 +1828,223 @@ async function somarRecebido(userId: string, opts: ContasReceberConsulta): Promi
 }
 
 /**
+ * Baixa de venda sem carnê não entra em Contas a receber, que só lista boletos.
+ * Cria o carnê já pago, com a data e o banco do recebimento.
+ */
+export async function garantirCarnePagoDaParcela(
+  userId: string,
+  input: {
+    vendaId: string;
+    parcelaId: string;
+    clienteId: string;
+    numeroParcela: number;
+    totalParcelas: number;
+    valor: number;
+    dataVencimento: string;
+    dataPagamento: string;
+    tipoEmissao: 'sicoob' | 'c6' | 'informativo';
+    descricao?: string;
+  },
+): Promise<boolean> {
+  const { data: existente, error: eEx } = await supabase
+    .from('boletos_parcela_venda')
+    .select('id')
+    .eq('user_id', userId)
+    .eq('parcela_id', input.parcelaId)
+    .maybeSingle();
+  if (eEx) throw wrapBoletoDbError(eEx);
+  if (existente?.id) return false;
+
+  const snap = await buildSnapshotBenefPag(userId, input.clienteId).catch(() => null);
+  const dataPagamento = String(input.dataPagamento).slice(0, 10);
+  const row = {
+    user_id: userId,
+    origem: 'venda' as const,
+    venda_id: input.vendaId,
+    parcela_id: input.parcelaId,
+    mensalidade_id: null,
+    numero_parcela: input.numeroParcela,
+    total_parcelas_venda: Math.max(1, input.totalParcelas),
+    ...(snap ?? {}),
+    venda_descricao_resumo: (input.descricao?.trim() || 'Venda').slice(0, 4000),
+    valor_documento: input.valor,
+    data_vencimento: String(input.dataVencimento).slice(0, 10),
+    nosso_numero: nossoNumeroDeId(input.parcelaId),
+    numero_documento: numeroDocumentoVenda(input.vendaId, input.numeroParcela, Math.max(1, input.totalParcelas)),
+    tipo_emissao: input.tipoEmissao,
+    status_registro: 'pago' as const,
+    data_liquidacao_sicoob: dataPagamento,
+  };
+  let { error } = await supabase.from('boletos_parcela_venda').insert(row);
+  if (error && /já tem boleto neste dia/i.test(error.message)) {
+    // O limite de um boleto por dia não vale para baixa. O status baixado passa no gatilho;
+    // em seguida volta para pago (o gatilho só age na inclusão).
+    const criado = await supabase
+      .from('boletos_parcela_venda')
+      .insert({ ...row, status_registro: 'baixado' })
+      .select('id')
+      .maybeSingle();
+    if (criado.error || !criado.data?.id) return false;
+    const promovido = await supabase
+      .from('boletos_parcela_venda')
+      .update({ status_registro: 'pago', data_liquidacao_sicoob: dataPagamento })
+      .eq('id', criado.data.id)
+      .eq('user_id', userId);
+    if (promovido.error) return false;
+    return true;
+  }
+  if (error) {
+    if (/duplicate|unique|23505/i.test(error.message)) return false;
+    throw wrapBoletoDbError(error);
+  }
+  return true;
+}
+
+async function criarCarnesDeBaixasSemBoleto(userId: string): Promise<number> {
+  const pays: {
+    data_pagamento?: string | null;
+    banco_recebimento?: string | null;
+    venda_id?: string | null;
+    pagamento_parcelas?: { parcela_id?: string | null } | { parcela_id?: string | null }[] | null;
+  }[] = [];
+  for (let from = 0; ; from += 1000) {
+    const comBanco = await supabase
+      .from('pagamentos_venda')
+      .select('data_pagamento, banco_recebimento, venda_id, pagamento_parcelas(parcela_id)')
+      .eq('user_id', userId)
+      .order('id', { ascending: true })
+      .range(from, from + 999);
+    const consulta = comBanco.error && /banco_recebimento|column|schema cache/i.test(comBanco.error.message)
+      ? await supabase
+          .from('pagamentos_venda')
+          .select('data_pagamento, venda_id, pagamento_parcelas(parcela_id)')
+          .eq('user_id', userId)
+          .order('id', { ascending: true })
+          .range(from, from + 999)
+      : comBanco;
+    if (consulta.error) return 0;
+    const lote = (consulta.data ?? []) as typeof pays;
+    pays.push(...lote);
+    if (lote.length < 1000) break;
+  }
+
+  const infoPorParcela = new Map<string, { data: string; banco: 'sicoob' | 'c6' | 'informativo'; vendaId: string }>();
+  for (const pay of pays) {
+    const vendaId = pay.venda_id ? String(pay.venda_id) : '';
+    const data = pay.data_pagamento ? String(pay.data_pagamento).slice(0, 10) : '';
+    if (!vendaId || !/^\d{4}-\d{2}-\d{2}$/.test(data)) continue;
+    const banco = pay.banco_recebimento === 'c6' || pay.banco_recebimento === 'sicoob'
+      ? pay.banco_recebimento
+      : 'informativo';
+    const alocs = Array.isArray(pay.pagamento_parcelas)
+      ? pay.pagamento_parcelas
+      : pay.pagamento_parcelas
+        ? [pay.pagamento_parcelas]
+        : [];
+    for (const aloc of alocs) {
+      const parcelaId = aloc.parcela_id ? String(aloc.parcela_id) : '';
+      if (!parcelaId) continue;
+      const atual = infoPorParcela.get(parcelaId);
+      if (!atual || data > atual.data) infoPorParcela.set(parcelaId, { data, banco, vendaId });
+    }
+  }
+  const parcelaIds = [...infoPorParcela.keys()];
+  if (!parcelaIds.length) return 0;
+
+  const comBoleto = new Set<string>();
+  for (let i = 0; i < parcelaIds.length; i += 80) {
+    const fatia = parcelaIds.slice(i, i + 80);
+    const { data, error } = await supabase
+      .from('boletos_parcela_venda')
+      .select('parcela_id')
+      .eq('user_id', userId)
+      .in('parcela_id', fatia);
+    if (error) return 0;
+    for (const row of (data ?? []) as { parcela_id?: string | null }[]) {
+      if (row.parcela_id) comBoleto.add(String(row.parcela_id));
+    }
+  }
+
+  const faltantes = parcelaIds.filter((id) => !comBoleto.has(id));
+  if (!faltantes.length) return 0;
+
+  const parcelas: {
+    id: string;
+    venda_id: string;
+    numero_parcela: number;
+    valor: number;
+    data_vencimento: string;
+    status?: string;
+  }[] = [];
+  for (let i = 0; i < faltantes.length; i += 80) {
+    const fatia = faltantes.slice(i, i + 80);
+    const { data, error } = await supabase
+      .from('parcelas_venda')
+      .select('id, venda_id, numero_parcela, valor, data_vencimento, status')
+      .in('id', fatia);
+    if (error) return 0;
+    parcelas.push(...((data ?? []) as typeof parcelas));
+  }
+  const pagos = parcelas.filter((p) => p.status === 'pago');
+  if (!pagos.length) return 0;
+
+  const vendaIds = [...new Set(pagos.map((p) => p.venda_id))];
+  const vendas = new Map<string, { cliente_id: string; descricao: string; total: number }>();
+  for (let i = 0; i < vendaIds.length; i += 80) {
+    const fatia = vendaIds.slice(i, i + 80);
+    const { data, error } = await supabase
+      .from('vendas')
+      .select('id, cliente_id, descricao')
+      .eq('user_id', userId)
+      .in('id', fatia);
+    if (error) return 0;
+    for (const v of (data ?? []) as { id: string; cliente_id?: string | null; descricao?: string | null }[]) {
+      if (!v.cliente_id) continue;
+      vendas.set(v.id, { cliente_id: String(v.cliente_id), descricao: v.descricao?.trim() || 'Venda', total: 1 });
+    }
+    const { data: contagem } = await supabase
+      .from('parcelas_venda')
+      .select('venda_id')
+      .in('venda_id', fatia);
+    const totais = new Map<string, number>();
+    for (const row of (contagem ?? []) as { venda_id?: string | null }[]) {
+      const id = row.venda_id ? String(row.venda_id) : '';
+      if (!id) continue;
+      totais.set(id, (totais.get(id) ?? 0) + 1);
+    }
+    for (const [id, total] of totais) {
+      const venda = vendas.get(id);
+      if (venda) venda.total = total;
+    }
+  }
+
+  let criados = 0;
+  for (const parcela of pagos) {
+    const info = infoPorParcela.get(parcela.id);
+    const venda = vendas.get(parcela.venda_id);
+    if (!info || !venda) continue;
+    try {
+      const criou = await garantirCarnePagoDaParcela(userId, {
+        vendaId: parcela.venda_id,
+        parcelaId: parcela.id,
+        clienteId: venda.cliente_id,
+        numeroParcela: parcela.numero_parcela,
+        totalParcelas: venda.total,
+        valor: parcela.valor,
+        dataVencimento: parcela.data_vencimento,
+        dataPagamento: info.data,
+        tipoEmissao: info.banco,
+        descricao: venda.descricao,
+      });
+      if (criou) criados += 1;
+    } catch {
+      /* a próxima abertura de Contas a receber tenta de novo */
+    }
+  }
+  return criados;
+}
+
+/**
  * Alinha carnês pagos no título mas com status "baixado"/sem data de liquidação.
  * Sem isso, o filtro por data de pagamento (data_liquidacao_sicoob) esconde o título.
  */
@@ -1909,6 +2126,12 @@ export async function repararBoletosPagosInconsistentes(userId: string): Promise
       .eq('id', b.id)
       .eq('user_id', userId);
     if (!error) corrigidos += 1;
+  }
+
+  try {
+    corrigidos += await criarCarnesDeBaixasSemBoleto(userId);
+  } catch {
+    /* a lista segue com os carnês que já existem */
   }
 
   return corrigidos;

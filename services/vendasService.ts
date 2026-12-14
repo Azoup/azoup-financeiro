@@ -1,5 +1,5 @@
 import { supabase } from '@/lib/supabase';
-import { gerarBoletosParaVendaCriada } from '@/services/boletoParcelaService';
+import { garantirCarnePagoDaParcela, gerarBoletosParaVendaCriada } from '@/services/boletoParcelaService';
 import type {
   NovaVendaInput,
   PagamentoParcelaRow,
@@ -763,6 +763,33 @@ export async function registrarPagamentoVenda(
         .eq('user_id', userId)
         .in('status_registro', ['registrado', 'pendente', 'informativo', 'erro', 'baixado', 'pago']);
       if (eBol) throw new Error(eBol.message);
+    }
+    if (st === 'pago') {
+      const { data: vendaCab } = await supabase
+        .from('vendas')
+        .select('cliente_id, descricao')
+        .eq('id', vendaId)
+        .eq('user_id', userId)
+        .maybeSingle();
+      const clienteId = (vendaCab as { cliente_id?: string | null } | null)?.cliente_id;
+      if (clienteId) {
+        try {
+          await garantirCarnePagoDaParcela(userId, {
+            vendaId,
+            parcelaId: p.id,
+            clienteId,
+            numeroParcela: p.numero_parcela,
+            totalParcelas: plist.length,
+            valor: p.valor,
+            dataVencimento: p.data_vencimento,
+            dataPagamento: input.data_pagamento,
+            tipoEmissao: bancoRec ?? 'informativo',
+            descricao: (vendaCab as { descricao?: string | null }).descricao ?? 'Venda',
+          });
+        } catch {
+          /* a baixa da venda já foi gravada; o carnê não pode desfazer o recebimento */
+        }
+      }
     }
   }
 

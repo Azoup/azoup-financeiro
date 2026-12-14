@@ -455,7 +455,7 @@ export default function VendaDetailScreen() {
                       {pdfBusyId === boleto.id ? 'Abrindo boleto…' : 'Baixar boleto'}
                     </Text>
                   </Pressable>
-                ) : (
+                ) : open ? (
                   <Pressable
                     style={styles.pPdf}
                     disabled={gerandoCarne}
@@ -466,7 +466,7 @@ export default function VendaDetailScreen() {
                       {gerandoCarne ? 'Gerando carnê…' : 'Gerar boleto'}
                     </Text>
                   </Pressable>
-                )}
+                ) : null}
                 {open ? (
                   <Pressable
                     style={styles.pPdf}
