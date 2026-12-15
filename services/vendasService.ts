@@ -1072,7 +1072,10 @@ export async function cancelarVenda(userId: string, vendaId: string): Promise<vo
   if (eLog) throw new Error(eLog.message);
 }
 
-/** Cancela uma parcela em aberto (boleto da venda) sem marcar como pago. Baixa no banco se registrado. */
+/**
+ * Cancela uma parcela em aberto só no sistema, sem marcar como pago.
+ * Não baixa o boleto no Sicoob nem no C6 enquanto o IP da hospedagem não for fixo.
+ */
 export async function cancelarParcelaVenda(userId: string, parcelaId: string): Promise<void> {
   const { data: p, error: e0 } = await supabase
     .from('parcelas_venda')
@@ -1112,28 +1115,6 @@ export async function cancelarParcelaVenda(userId: string, parcelaId: string): P
     .eq('user_id', userId);
   if (eBol) throw new Error(eBol.message);
 
-  const paraBanco = ((bols ?? []) as {
-    id: string;
-    status_registro: string;
-    c6_boleto_id: string | null;
-    nosso_numero_banco: string | null;
-  }[]).filter(
-    (bol) =>
-      bol.status_registro === 'registrado' ||
-      Boolean(bol.c6_boleto_id) ||
-      Boolean(bol.nosso_numero_banco),
-  );
-
-  if (paraBanco.length) {
-    const { cancelarBoletosNoBanco } = await import('@/services/cancelarBoletoBancoService');
-    const bancoRes = await cancelarBoletosNoBanco(paraBanco.map((x) => x.id));
-    if (bancoRes.erros.length) {
-      throw new Error(
-        `Não foi possível cancelar no banco. O sistema não foi alterado.\n${bancoRes.erros.join('\n')}`,
-      );
-    }
-  }
-
   const { error: e1 } = await supabase
     .from('parcelas_venda')
     .update({ status: 'cancelado' })
@@ -1155,9 +1136,7 @@ export async function cancelarParcelaVenda(userId: string, parcelaId: string): P
         boleto_id: bol.id,
         acao: 'CANCELAMENTO_MANUAL',
         usuario_id: userId,
-        detalhes: paraBanco.length
-          ? 'Parcela cancelada no sistema após baixa/cancelamento no banco.'
-          : 'Parcela/boleto cancelado no sistema (sem registro bancário).',
+        detalhes: 'Parcela cancelada só no sistema. O boleto no banco não foi alterado.',
         payload_resposta: null,
       })),
     );

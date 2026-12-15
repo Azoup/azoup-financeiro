@@ -245,7 +245,7 @@ export function ContaReceberAcoesModal({
               <AcaoRow
                 icon="close-circle-outline"
                 label={cancelBusy ? 'Cancelando…' : 'Cancelar boleto'}
-                sub="Cancela no sistema e baixar/cancela no banco (Sicoob/C6) se estiver registrado"
+                sub="Cancela só no sistema. O boleto continua valendo no banco"
                 onPress={onCancelar!}
                 disabled={cancelBusy}
                 busy={cancelBusy}

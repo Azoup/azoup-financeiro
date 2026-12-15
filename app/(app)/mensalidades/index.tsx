@@ -566,13 +566,13 @@ export default function HistoricoMensalidadesGeradasScreen() {
     }
     const ok = await confirmDestructive(
       'Cancelar boleto / mês',
-      'O mês ficará cancelado (não pago) e o boleto será baixado/cancelado no banco se estiver registrado. Continuar?',
+      'O mês fica cancelado só no sistema. O boleto continua valendo no banco. Continuar?',
     );
     if (!ok) return;
     setAcoesM(null);
     try {
       await cancelarMensalidadeGerada(user.id, m.id);
-      showAppSuccess('Mensalidade cancelada (sistema + banco quando registrado).');
+      showAppSuccess('Cancelado só no sistema. O boleto no banco não foi alterado.');
       await load();
     } catch (e) {
       showAppError((e as Error).message);

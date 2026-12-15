@@ -742,8 +742,8 @@ export default function ContasReceberScreen() {
     const ok = await confirmDestructive(
       'Cancelar boleto',
       item.origem === 'mensalidade'
-        ? 'O mês ficará cancelado (não pago) e o boleto será baixado/cancelado no banco se estiver registrado. Continuar?'
-        : 'A parcela ficará cancelada e o boleto será baixado/cancelado no banco se estiver registrado. Continuar?',
+        ? 'O mês fica cancelado só no sistema. O boleto continua valendo no banco. Continuar?'
+        : 'A parcela fica cancelada só no sistema. O boleto continua valendo no banco. Continuar?',
     );
     if (!ok) return;
     fecharAcoes();
@@ -757,7 +757,11 @@ export default function ContasReceberScreen() {
         throw new Error('Não foi possível identificar a cobrança para cancelar.');
       }
       await refreshLista();
-      Toast.show({ type: 'success', text1: 'Boleto cancelado no sistema e no banco (quando aplicável).' });
+      Toast.show({
+        type: 'success',
+        text1: 'Cancelado só no sistema.',
+        text2: 'O boleto no banco não foi alterado.',
+      });
     } catch (e) {
       Toast.show({ type: 'error', text1: (e as Error).message });
     } finally {

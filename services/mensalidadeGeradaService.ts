@@ -1102,8 +1102,9 @@ export function podeEstornarPagamentoMensalidadeGerada(
 }
 
 /**
- * Cancela o mês da mensalidade (status cancelado, não pago) e marca o carnê/boleto como baixado.
- * Se o boleto estiver registrado no banco (Sicoob/C6), baixa/cancela lá antes — senão não altera o sistema.
+ * Cancela o mês da mensalidade só no sistema e marca o carnê como baixado.
+ * Não chama Sicoob nem C6: o IP de saída da hospedagem muda e o Sicoob recusa a baixa.
+ * O título segue ativo no banco até alguém cancelar lá, ou até a integração voltar.
  */
 export async function cancelarMensalidadeGerada(userId: string, mensalidadeId: string): Promise<void> {
   const { data: b, error: e0 } = await supabase
@@ -1126,29 +1127,6 @@ export async function cancelarMensalidadeGerada(userId: string, mensalidadeId: s
     .eq('user_id', userId);
   if (eBol) throw new Error(eBol.message);
 
-  const paraBanco = ((bols ?? []) as {
-    id: string;
-    status_registro: string;
-    tipo_emissao: string | null;
-    c6_boleto_id: string | null;
-    nosso_numero_banco: string | null;
-  }[]).filter(
-    (bol) =>
-      bol.status_registro === 'registrado' ||
-      Boolean(bol.c6_boleto_id) ||
-      Boolean(bol.nosso_numero_banco),
-  );
-
-  if (paraBanco.length) {
-    const { cancelarBoletosNoBanco } = await import('@/services/cancelarBoletoBancoService');
-    const bancoRes = await cancelarBoletosNoBanco(paraBanco.map((x) => x.id));
-    if (bancoRes.erros.length) {
-      throw new Error(
-        `Não foi possível cancelar no banco. O sistema não foi alterado.\n${bancoRes.erros.join('\n')}`,
-      );
-    }
-  }
-
   const { error: e1 } = await supabase
     .from('mensalidades')
     .update({ status: 'cancelado' })
@@ -1169,9 +1147,8 @@ export async function cancelarMensalidadeGerada(userId: string, mensalidadeId: s
         boleto_id: bol.id,
         acao: 'CANCELAMENTO_MANUAL',
         usuario_id: userId,
-        detalhes: paraBanco.length
-          ? 'Mensalidade cancelada no sistema após baixa/cancelamento no banco.'
-          : 'Mensalidade cancelada no sistema (carnê sem registro bancário).',
+        detalhes:
+          'Mensalidade cancelada só no sistema. O boleto no banco não foi alterado.',
         payload_resposta: null,
       })),
     );
