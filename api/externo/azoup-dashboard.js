@@ -24,7 +24,25 @@ function valorCentavos(a) {
   if (!a) return 0;
   if (a.valor_atual_centavos != null) return Number(a.valor_atual_centavos) || 0;
   if (a.valor_mensal_atual != null) return Math.round(Number(a.valor_mensal_atual) * 100) || 0;
+  if (a.valor != null) return Math.round(Number(a.valor) * 100) || 0;
   return 0;
+}
+
+async function paginarColunas(admin, tabela, colunas, filtro) {
+  let ultimo;
+  for (const cols of colunas) {
+    try {
+      return await paginar(() => {
+        let q = admin.from(tabela).select(cols);
+        if (filtro) q = filtro(q);
+        return q;
+      });
+    } catch (e) {
+      ultimo = e;
+      if (!/does not exist|column/i.test(e.message || '')) throw e;
+    }
+  }
+  throw ultimo;
 }
 
 async function paginar(fazer) {
@@ -41,14 +59,16 @@ async function paginar(fazer) {
 async function listarClientesWebAtivos(admin) {
   const [clientes, empresas, assinaturas] = await Promise.all([
     paginar(() => admin.from('clientes_azoup').select('id,nome,email')),
-    paginar(() =>
-      admin.from('empresas').select('cliente_id,cnpj,razao_social,nome_fantasia').eq('empresa_matriz', true),
+    paginarColunas(
+      admin,
+      'empresas',
+      ['cliente_id,cnpj,razao_social,nome_fantasia', '*'],
+      (q) => q.eq('empresa_matriz', true),
     ),
-    paginar(() =>
-      admin
-        .from('assinaturas_clientes')
-        .select('cliente_id,status,valor_atual_centavos,valor_mensal_atual,atualizado_em,data_inicio,criado_em'),
-    ),
+    paginarColunas(admin, 'assinaturas_clientes', [
+      'cliente_id,status,valor_mensal_atual,atualizado_em,data_inicio,criado_em,plano_id',
+      '*',
+    ]),
   ]);
 
   const empresaPorCliente = new Map();
