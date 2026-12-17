@@ -168,9 +168,15 @@ export function buildAzoupClientesExport(
       kvSection('Resumo', [
         { label: 'Total filtrado', value: String(clientes.length) },
         {
-          label: 'Soma valor líquido',
+          label: 'Total com desconto',
           value: formatBRL(
             clientes.reduce((s, c) => s + (Number(c.valor_centavos) || 0), 0) / 100,
+          ),
+        },
+        {
+          label: 'Total sem desconto',
+          value: formatBRL(
+            clientes.reduce((s, c) => s + (Number(c.valor_bruto_centavos) || 0), 0) / 100,
           ),
         },
       ]),

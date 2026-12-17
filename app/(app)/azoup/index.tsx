@@ -343,7 +343,7 @@ export default function AzoupDashboardScreen() {
         )}
         <Text style={styles.clienteValor}>{formatBRL(liquido)}</Text>
         {temDesconto ? (
-          <Text style={styles.clienteValorBruto}>Cheio {formatBRL(bruto)}</Text>
+          <Text style={styles.clienteValorBruto}>Sem desconto {formatBRL(bruto)}</Text>
         ) : null}
         {item.empresa_matriz_cnpj ? (
           <Text style={styles.clienteMeta} numberOfLines={1}>
@@ -396,12 +396,11 @@ export default function AzoupDashboardScreen() {
         <Text style={styles.heroEyebrow}>AZOUP - WEB</Text>
         <Text style={styles.heroTitle}>Painel SaaS</Text>
         <Text style={styles.heroLead}>
-          Clientes, planos e MRR (líquido e valor cheio). Emita NFS-e dos assinantes com CNPJ.
+          Clientes, planos e os dois totais das assinaturas ativas: com desconto e sem desconto.
         </Text>
         {data ? (
           <Text style={styles.heroUpdated}>
-            Atualizado {formatDateTimeBRFromISO(data.gerado_em) || 'agora'} · fonte{' '}
-            {data.mrr_fonte === 'stripe' ? 'Stripe (cupons)' : 'local'}
+            Atualizado {formatDateTimeBRFromISO(data.gerado_em) || 'agora'} · ativas, Asaas e Stripe
           </Text>
         ) : null}
       </View>
@@ -424,28 +423,29 @@ export default function AzoupDashboardScreen() {
         <>
           <Card style={styles.mrrCard} padded={false}>
             <View style={styles.mrrInner}>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.mrrLabel}>MRR líquido (após cupom)</Text>
-                <Text style={styles.mrrValue}>{formatBRL(centavosParaReais(data.mrr_centavos))}</Text>
-                <Text style={styles.mrrSub}>
-                  Valor cheio: {formatBRL(centavosParaReais(data.mrr_bruto_centavos))}
-                  {data.desconto_centavos > 0
-                    ? ` · Descontos: ${formatBRL(centavosParaReais(data.desconto_centavos))}`
-                    : ''}
-                </Text>
-                <Text style={styles.mrrSub}>
-                  {data.clientes_assinatura_ativa} ativas
-                  {data.assinaturas_com_desconto > 0
-                    ? ` · ${data.assinaturas_com_desconto} com cupom`
-                    : data.mrr_fonte === 'stripe'
-                      ? ' · nenhum cupom no próximo ciclo'
-                      : ' · configure AZOUP_STRIPE_SECRET_KEY p/ cupons'}
+              <View style={styles.mrrCol}>
+                <Text style={styles.mrrLabel}>Com desconto</Text>
+                <Text style={styles.mrrValue} numberOfLines={1} adjustsFontSizeToFit>
+                  {formatBRL(centavosParaReais(data.mrr_centavos))}
                 </Text>
               </View>
-              <View style={styles.mrrBadge}>
-                <Ionicons name="trending-up" size={26} color={colors.orange} />
+              <View style={styles.mrrDivider} />
+              <View style={styles.mrrCol}>
+                <Text style={styles.mrrLabel}>Sem desconto</Text>
+                <Text style={styles.mrrValue} numberOfLines={1} adjustsFontSizeToFit>
+                  {formatBRL(centavosParaReais(data.mrr_bruto_centavos))}
+                </Text>
               </View>
             </View>
+            <Text style={styles.mrrSub}>
+              {data.clientes_assinatura_ativa} assinaturas ativas
+              {data.desconto_centavos > 0
+                ? ` · descontos ${formatBRL(centavosParaReais(data.desconto_centavos))}`
+                : ''}
+              {data.assinaturas_com_desconto > 0
+                ? ` · ${data.assinaturas_com_desconto} com cupom`
+                : ''}
+            </Text>
           </Card>
 
           {nfMsg ? (
@@ -747,9 +747,18 @@ const styles = StyleSheet.create({
   },
   mrrInner: {
     flexDirection: 'row',
-    alignItems: 'center',
+    alignItems: 'stretch',
     gap: spacing.md,
     padding: spacing.md,
+    paddingBottom: spacing.sm,
+  },
+  mrrCol: {
+    flex: 1,
+    minWidth: 0,
+  },
+  mrrDivider: {
+    width: 1,
+    backgroundColor: 'rgba(255,255,255,0.18)',
   },
   mrrLabel: {
     fontFamily: fonts.semibold,
@@ -759,24 +768,17 @@ const styles = StyleSheet.create({
   mrrValue: {
     marginTop: 4,
     fontFamily: fonts.extrabold,
-    fontSize: 30,
-    letterSpacing: -0.6,
+    fontSize: 22,
+    letterSpacing: -0.4,
     color: colors.white,
   },
   mrrSub: {
-    marginTop: 6,
+    paddingHorizontal: spacing.md,
+    paddingBottom: spacing.md,
     fontFamily: fonts.regular,
     fontSize: 12,
     color: 'rgba(255,255,255,0.6)',
     lineHeight: 16,
-  },
-  mrrBadge: {
-    width: 52,
-    height: 52,
-    borderRadius: radius.lg,
-    backgroundColor: colors.orangeSoft,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   metricsGrid: {
     flexDirection: 'row',

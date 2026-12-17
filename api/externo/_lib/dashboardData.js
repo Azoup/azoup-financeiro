@@ -43,6 +43,65 @@ function mrrLocalDeAssinatura(a) {
   return 0;
 }
 
+function cupomAindaVale(cupom) {
+  if (!cupom || cupom.ativo === false) return false;
+  const duration = `${cupom.duration ?? ''}`.trim().toLowerCase();
+  const ciclos = Math.max(0, Math.floor(Number(cupom.ciclos_aplicados) || 0));
+  if (duration === 'forever') return true;
+  if (duration === 'once') return ciclos < 1;
+  if (duration === 'repeating') {
+    const meses = Math.max(1, Math.floor(Number(cupom.duration_in_months) || 1));
+    return ciclos < meses;
+  }
+  return false;
+}
+
+/**
+ * O valor gravado na assinatura já é o que o cliente paga.
+ * O cupom ativo reconstitui o valor cheio para o totalizador.
+ */
+function descontoCentavosDoCupom(liquidoCentavos, cupom) {
+  const liquido = Math.max(0, Math.round(Number(liquidoCentavos) || 0));
+  if (!cupomAindaVale(cupom) || liquido <= 0) return 0;
+  const type = `${cupom.discount_type ?? ''}`.trim().toLowerCase();
+  const value = Number(cupom.discount_value) || 0;
+  if (value <= 0) return 0;
+  if (type === 'percent') {
+    const pct = Math.min(100, Math.max(0, value));
+    if (pct <= 0 || pct >= 100) return 0;
+    const bruto = Math.round(liquido / (1 - pct / 100));
+    return Math.max(0, bruto - liquido);
+  }
+  if (type === 'amount') {
+    const mensalReais = cupom.cupom_anual === true ? value / 12 : value;
+    return Math.max(0, Math.round(mensalReais * 100));
+  }
+  return 0;
+}
+
+function aplicarCupomLocal(liquidoCentavos, brutoCentavos, descontoCentavos, cupom) {
+  const liquido = Math.max(0, Math.round(Number(liquidoCentavos) || 0));
+  const bruto = Math.max(liquido, Math.round(Number(brutoCentavos) || 0));
+  const desconto = Math.max(0, Math.round(Number(descontoCentavos) || 0));
+  if (desconto > 0 || bruto > liquido) {
+    return { liquido, bruto, desconto: desconto > 0 ? desconto : bruto - liquido };
+  }
+  const doCupom = descontoCentavosDoCupom(liquido, cupom);
+  if (doCupom <= 0) return { liquido, bruto: liquido, desconto: 0 };
+  return { liquido, bruto: liquido + doCupom, desconto: doCupom };
+}
+
+function cupomPorClienteMaisRecente(rows) {
+  const map = new Map();
+  for (const row of rows ?? []) {
+    if (!row?.cliente_id || !cupomAindaVale(row)) continue;
+    const atual = map.get(row.cliente_id);
+    const criado = `${row.criado_em ?? ''}`;
+    if (!atual || criado.localeCompare(`${atual.criado_em ?? ''}`) > 0) map.set(row.cliente_id, row);
+  }
+  return map;
+}
+
 function nomeCliente(c) {
   return c.nome?.trim() || c.email?.trim() || `Cliente ${String(c.id).slice(0, 8)}`;
 }
@@ -82,7 +141,7 @@ async function carregarDashboardAzoup(admin) {
     .select('*', { count: 'exact', head: true });
   if (errCount) throw new Error(errCount.message);
 
-  const [assinaturasRes, planosRes, clientesRes, empresasRes] = await Promise.all([
+  const [assinaturasRes, planosRes, clientesRes, empresasRes, cuponsRes] = await Promise.all([
     admin.from('assinaturas_clientes').select(ASSINATURA_SELECT_COLS).limit(8000),
     admin.from('planos_assinatura').select('id,nome'),
     admin
@@ -95,6 +154,13 @@ async function carregarDashboardAzoup(admin) {
       .select('*')
       .eq('empresa_matriz', true)
       .limit(5000),
+    admin
+      .from('assinatura_cupons')
+      .select(
+        'cliente_id, discount_type, discount_value, duration, duration_in_months, ciclos_aplicados, cupom_anual, ativo, criado_em',
+      )
+      .eq('ativo', true)
+      .limit(5000),
   ]);
 
   if (assinaturasRes.error) throw new Error(assinaturasRes.error.message);
@@ -106,6 +172,7 @@ async function carregarDashboardAzoup(admin) {
   const assinaturas = assinaturasRes.data ?? [];
   const planos = planosRes.data ?? [];
   const clientes = clientesRes.data ?? [];
+  const cuponsPorCliente = cupomPorClienteMaisRecente(cuponsRes.error ? [] : cuponsRes.data);
 
   const planosMap = new Map();
   for (const p of planos) {
@@ -124,7 +191,6 @@ async function carregarDashboardAzoup(admin) {
   let clientesTrial = 0;
   let clientesInadimplentes = 0;
   let clientesCancelados = 0;
-  let mrrLocalCentavos = 0;
   const porPlano = new Map();
 
   for (const a of porCliente.values()) {
@@ -133,9 +199,6 @@ async function carregarDashboardAzoup(admin) {
     if (grupo === 'trial') clientesTrial += 1;
     if (grupo === 'inadimplente') clientesInadimplentes += 1;
     if (grupo === 'cancelada') clientesCancelados += 1;
-
-    const centavos = mrrLocalDeAssinatura(a);
-    if (centavos > 0 && grupo === 'ativa') mrrLocalCentavos += centavos;
 
     if (a.plano_id == null || `${a.plano_id}` === '') continue;
     const pid = String(a.plano_id);
@@ -169,8 +232,12 @@ async function carregarDashboardAzoup(admin) {
     const planoId = assinatura?.plano_id != null ? String(assinatura.plano_id) : null;
     const localCentavos = assinatura ? mrrLocalDeAssinatura(assinatura) : 0;
     const stripeVal = mrrStripe?.porCliente?.get(c.id) ?? null;
-    const valorLiquido = stripeVal?.liquido_centavos ?? localCentavos;
-    const valorBruto = stripeVal?.bruto_centavos ?? localCentavos;
+    const valores = aplicarCupomLocal(
+      stripeVal?.liquido_centavos ?? localCentavos,
+      stripeVal?.bruto_centavos ?? localCentavos,
+      stripeVal?.desconto_centavos ?? 0,
+      cuponsPorCliente.get(c.id),
+    );
     const empresa = empresaPorCliente.get(c.id) ?? null;
     const cnpj = onlyDigits(empresa?.cnpj);
     const endereco = pickEnderecoEmpresa(empresa);
@@ -183,15 +250,27 @@ async function carregarDashboardAzoup(admin) {
       plano_nome: planoId ? planosMap.get(planoId) ?? null : null,
       status_grupo: grupo,
       status_label: assinatura?.status ?? 'Sem assinatura',
-      valor_centavos: valorLiquido,
-      valor_bruto_centavos: valorBruto,
-      desconto_centavos: stripeVal?.desconto_centavos ?? 0,
+      valor_centavos: valores.liquido,
+      valor_bruto_centavos: valores.bruto,
+      desconto_centavos: valores.desconto,
       empresa_matriz_nome: rotuloEmpresaMatriz(empresa),
       empresa_matriz_cnpj: cnpj.length === 14 ? cnpj : cnpj || null,
       pode_emitir_nf: cnpj.length === 14,
       endereco,
     };
   });
+
+  let mrrLiquidoCentavos = 0;
+  let mrrBrutoCentavos = 0;
+  let descontoCentavos = 0;
+  let assinaturasComDesconto = 0;
+  for (const cliente of listaClientes) {
+    if (cliente.status_grupo !== 'ativa') continue;
+    mrrLiquidoCentavos += cliente.valor_centavos;
+    mrrBrutoCentavos += cliente.valor_bruto_centavos;
+    descontoCentavos += cliente.desconto_centavos;
+    if (cliente.desconto_centavos > 0) assinaturasComDesconto += 1;
+  }
 
   return {
     gerado_em: new Date().toISOString(),
@@ -201,10 +280,10 @@ async function carregarDashboardAzoup(admin) {
     clientes_trial: clientesTrial,
     clientes_inadimplentes: clientesInadimplentes,
     clientes_cancelados: clientesCancelados,
-    mrr_centavos: mrrStripe?.mrr_centavos ?? mrrLocalCentavos,
-    mrr_bruto_centavos: mrrStripe?.mrr_bruto_centavos ?? mrrLocalCentavos,
-    desconto_centavos: mrrStripe?.desconto_centavos ?? 0,
-    assinaturas_com_desconto: mrrStripe?.assinaturas_com_desconto ?? 0,
+    mrr_centavos: mrrLiquidoCentavos,
+    mrr_bruto_centavos: mrrBrutoCentavos,
+    desconto_centavos: descontoCentavos,
+    assinaturas_com_desconto: assinaturasComDesconto,
     planos_clientes: planosClientes,
     clientes: listaClientes,
   };
@@ -225,9 +304,17 @@ async function carregarClienteAzoupParaNf(admin, azoupClienteId) {
   if (cErr) throw new Error(cErr.message);
   if (!cliente) throw new Error('Cliente Azoup não encontrado.');
 
-  const [assinaturasRes, empresasRes] = await Promise.all([
+  const [assinaturasRes, empresasRes, cuponsRes] = await Promise.all([
     admin.from('assinaturas_clientes').select(ASSINATURA_SELECT_COLS).eq('cliente_id', id).limit(50),
     admin.from('empresas').select('*').eq('cliente_id', id).eq('empresa_matriz', true).limit(5),
+    admin
+      .from('assinatura_cupons')
+      .select(
+        'cliente_id, discount_type, discount_value, duration, duration_in_months, ciclos_aplicados, cupom_anual, ativo, criado_em',
+      )
+      .eq('cliente_id', id)
+      .eq('ativo', true)
+      .limit(20),
   ]);
   if (assinaturasRes.error) throw new Error(assinaturasRes.error.message);
   if (empresasRes.error) throw new Error(empresasRes.error.message);
@@ -240,16 +327,26 @@ async function carregarClienteAzoupParaNf(admin, azoupClienteId) {
 
   let valor_centavos = assinatura ? mrrLocalDeAssinatura(assinatura) : 0;
   let valor_bruto_centavos = valor_centavos;
+  let desconto_centavos = 0;
   try {
     const mrr = await computeMrrStripe(admin, porCliente);
     const v = mrr?.porCliente?.get(id);
     if (v) {
       valor_centavos = v.liquido_centavos;
       valor_bruto_centavos = v.bruto_centavos;
+      desconto_centavos = v.desconto_centavos;
     }
   } catch {
     /* mantém local */
   }
+  const valores = aplicarCupomLocal(
+    valor_centavos,
+    valor_bruto_centavos,
+    desconto_centavos,
+    cupomPorClienteMaisRecente(cuponsRes.error ? [] : cuponsRes.data).get(id),
+  );
+  valor_centavos = valores.liquido;
+  valor_bruto_centavos = valores.bruto;
 
   return {
     id: cliente.id,
