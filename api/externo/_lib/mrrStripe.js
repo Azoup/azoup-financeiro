@@ -9,13 +9,15 @@ function onlyDigits(s) {
   return `${s ?? ''}`.replace(/\D/g, '');
 }
 
-async function stripeGet(path, secretKey) {
+async function stripeRequest(path, secretKey, { method = 'GET', form } = {}) {
   const res = await fetch(`https://api.stripe.com/v1${path}`, {
-    method: 'GET',
+    method,
     headers: {
       Authorization: `Bearer ${secretKey}`,
       Accept: 'application/json',
+      ...(form ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
     },
+    body: form ? new URLSearchParams(form).toString() : undefined,
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -26,6 +28,28 @@ async function stripeGet(path, secretKey) {
     throw err;
   }
   return body;
+}
+
+function stripeGet(path, secretKey) {
+  return stripeRequest(path, secretKey);
+}
+
+function valoresDaFatura(invoice) {
+  const liquido = Math.max(0, Math.round(Number(invoice?.total ?? 0)));
+  const descontoLista = invoice?.total_discount_amounts ?? [];
+  const desconto = Math.max(
+    0,
+    descontoLista.reduce((acc, d) => acc + Math.round(Number(d.amount ?? 0)), 0),
+  );
+  const bruto = Math.max(
+    liquido + desconto,
+    Math.round(Number(invoice?.subtotal ?? liquido + desconto)),
+  );
+  return {
+    liquido_centavos: liquido,
+    bruto_centavos: bruto,
+    desconto_centavos: Math.min(desconto, bruto),
+  };
 }
 
 function aplicarDescontoItens(subscription) {
@@ -59,32 +83,25 @@ function aplicarDescontoItens(subscription) {
 }
 
 async function mrrDeAssinaturaStripe(secretKey, subscriptionId) {
+  const id = encodeURIComponent(subscriptionId);
   try {
-    const upcoming = await stripeGet(
-      `/invoices/upcoming?subscription=${encodeURIComponent(subscriptionId)}`,
-      secretKey,
-    );
-    const liquido = Math.max(0, Math.round(Number(upcoming.total ?? 0)));
-    const descontoLista = upcoming.total_discount_amounts ?? [];
-    const desconto = Math.max(
-      0,
-      descontoLista.reduce((acc, d) => acc + Math.round(Number(d.amount ?? 0)), 0),
-    );
-    const bruto = Math.max(
-      liquido + desconto,
-      Math.round(Number(upcoming.subtotal ?? liquido + desconto)),
-    );
-    return {
-      liquido_centavos: liquido,
-      bruto_centavos: bruto,
-      desconto_centavos: Math.min(desconto, bruto),
-    };
+    // A próxima fatura traz o desconto recorrente. A rota antiga /invoices/upcoming foi desligada.
+    const preview = await stripeRequest('/invoices/create_preview', secretKey, {
+      method: 'POST',
+      form: { subscription: subscriptionId },
+    });
+    return valoresDaFatura(preview);
   } catch {
-    const subscription = await stripeGet(
-      `/subscriptions/${encodeURIComponent(subscriptionId)}?expand[]=discount&expand[]=items.data.price`,
-      secretKey,
-    );
-    return aplicarDescontoItens(subscription);
+    try {
+      const upcoming = await stripeGet(`/invoices/upcoming?subscription=${id}`, secretKey);
+      return valoresDaFatura(upcoming);
+    } catch {
+      const subscription = await stripeGet(
+        `/subscriptions/${id}?expand[]=discount&expand[]=discounts.coupon&expand[]=items.data.price`,
+        secretKey,
+      );
+      return aplicarDescontoItens(subscription);
+    }
   }
 }
 
