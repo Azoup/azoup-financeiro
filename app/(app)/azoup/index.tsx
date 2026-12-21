@@ -10,8 +10,12 @@ import {
   carregarLocaisAtivosECancelados,
   cruzarAzoupComLocais,
 } from '@/services/azoupCruzamentoService';
-import { setAzoupClienteSistemaAntigo } from '@/services/azoupMarcadoresService';
+import {
+  setAzoupClienteEmitente,
+  setAzoupClienteSistemaAntigo,
+} from '@/services/azoupMarcadoresService';
 import { emitirNfseClienteAzoup } from '@/services/azoupNfseService';
+import { emitenteNome } from '@/services/nfseEmitenteService';
 import { colors, radius, spacing } from '@/theme/colors';
 import { fonts } from '@/theme/typography';
 import type { AzoupClienteResumo, AzoupDashboardData, AzoupStatusGrupo } from '@/types/azoupAdmin';
@@ -40,6 +44,7 @@ const CLIENTES_POR_PAGINA = 10;
 
 type StatusFiltro = 'todos' | AzoupStatusGrupo;
 type OrigemFiltro = 'todos' | 'sistema_antigo' | 'sistema_novo';
+type EmpresaFaturaFiltro = 'todos' | 'sem_empresa' | string;
 
 const STATUS_OPTS: { id: StatusFiltro; label: string }[] = [
   { id: 'todos', label: 'Todos' },
@@ -109,7 +114,7 @@ function MetricPill({
 
 export default function AzoupDashboardScreen() {
   const { user } = useAuth();
-  const { emitenteInicial } = useEmpresaFiltro();
+  const { emitenteInicial, emitentes, empresaId, matchEmpresa } = useEmpresaFiltro();
   const [data, setData] = useState<AzoupDashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -118,12 +123,20 @@ export default function AzoupDashboardScreen() {
   const debouncedSearch = useDebounce(search, 280);
   const [statusFilter, setStatusFilter] = useState<StatusFiltro>('todos');
   const [origemFilter, setOrigemFilter] = useState<OrigemFiltro>('todos');
+  const [empresaFaturaFilter, setEmpresaFaturaFilter] = useState<EmpresaFaturaFiltro>('todos');
   const [pagina, setPagina] = useState(1);
   const [nfCliente, setNfCliente] = useState<AzoupClienteResumo | null>(null);
   const [nfLoading, setNfLoading] = useState(false);
   const [nfMsg, setNfMsg] = useState<string | null>(null);
   const [marcandoId, setMarcandoId] = useState<string | null>(null);
+  const [marcandoEmpresaId, setMarcandoEmpresaId] = useState<string | null>(null);
   const [cruzandoPdf, setCruzandoPdf] = useState(false);
+
+  const emitenteNomePorId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const e of emitentes) map.set(e.id, emitenteNome(e));
+    return map;
+  }, [emitentes]);
 
   const load = useCallback(async () => {
     const d = await fetchAzoupDashboard();
@@ -169,6 +182,15 @@ export default function AzoupDashboardScreen() {
       if (statusFilter !== 'todos' && c.status_grupo !== statusFilter) return false;
       if (origemFilter === 'sistema_antigo' && !c.sistema_antigo) return false;
       if (origemFilter === 'sistema_novo' && c.sistema_antigo) return false;
+      if (empresaId !== 'todos' && !matchEmpresa(c.emitente_nf_id)) return false;
+      if (empresaFaturaFilter === 'sem_empresa' && c.emitente_nf_id) return false;
+      if (
+        empresaFaturaFilter !== 'todos' &&
+        empresaFaturaFilter !== 'sem_empresa' &&
+        c.emitente_nf_id !== empresaFaturaFilter
+      ) {
+        return false;
+      }
       if (!term) return true;
       const hay = [
         c.nome,
@@ -179,12 +201,22 @@ export default function AzoupDashboardScreen() {
         c.empresa_matriz_cnpj ?? '',
         c.empresa_matriz_nome ?? '',
         c.sistema_antigo ? 'sistema antigo' : '',
+        c.emitente_nf_id ? emitenteNomePorId.get(c.emitente_nf_id) ?? '' : 'sem empresa',
       ]
         .join(' ')
         .toLowerCase();
       return hay.includes(term);
     });
-  }, [data?.clientes, debouncedSearch, statusFilter, origemFilter]);
+  }, [
+    data?.clientes,
+    debouncedSearch,
+    statusFilter,
+    origemFilter,
+    empresaId,
+    matchEmpresa,
+    empresaFaturaFilter,
+    emitenteNomePorId,
+  ]);
 
   const totalPaginas = Math.max(1, Math.ceil(filteredClientes.length / CLIENTES_POR_PAGINA));
   const clientesPagina = useMemo(() => {
@@ -194,7 +226,45 @@ export default function AzoupDashboardScreen() {
 
   useEffect(() => {
     setPagina(1);
-  }, [debouncedSearch, statusFilter, origemFilter]);
+  }, [debouncedSearch, statusFilter, origemFilter, empresaFaturaFilter, empresaId]);
+
+  const onMarcarEmpresaFatura = useCallback(
+    async (item: AzoupClienteResumo, emitenteNfId: string | null) => {
+      if (!user?.id) return;
+      setMarcandoEmpresaId(item.id);
+      try {
+        await setAzoupClienteEmitente(user.id, item.id, emitenteNfId);
+        setData((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            clientes: prev.clientes.map((c) =>
+              c.id === item.id
+                ? {
+                    ...c,
+                    emitente_nf_id: emitenteNfId,
+                    emitente_nome: emitenteNfId
+                      ? emitenteNomePorId.get(emitenteNfId) ?? null
+                      : null,
+                  }
+                : c,
+            ),
+          };
+        });
+        Toast.show({
+          type: 'success',
+          text1: emitenteNfId
+            ? `Faturando por ${emitenteNomePorId.get(emitenteNfId) ?? 'empresa'}.`
+            : 'Empresa de faturamento removida.',
+        });
+      } catch (e) {
+        Toast.show({ type: 'error', text1: (e as Error).message });
+      } finally {
+        setMarcandoEmpresaId(null);
+      }
+    },
+    [user?.id, emitenteNomePorId],
+  );
 
   const onToggleSistemaAntigo = useCallback(
     async (item: AzoupClienteResumo, next: boolean) => {
@@ -332,6 +402,17 @@ export default function AzoupDashboardScreen() {
                 <Text style={styles.antigoTagTxt}>Sistema antigo</Text>
               </View>
             ) : null}
+            {item.emitente_nf_id ? (
+              <View style={styles.empresaTag}>
+                <Text style={styles.empresaTagTxt} numberOfLines={1}>
+                  {emitenteNomePorId.get(item.emitente_nf_id) ?? 'Empresa'}
+                </Text>
+              </View>
+            ) : (
+              <View style={styles.empresaTagVazia}>
+                <Text style={styles.empresaTagVaziaTxt}>Sem empresa</Text>
+              </View>
+            )}
           </View>
         </View>
         {item.plano_nome ? (
@@ -371,6 +452,35 @@ export default function AzoupDashboardScreen() {
             trackColor={{ false: colors.gray200, true: 'rgba(230, 126, 34, 0.45)' }}
             thumbColor={antigo ? colors.orange : colors.gray400}
           />
+        </View>
+        <Text style={styles.empresaFaturaLab}>Empresa de faturamento</Text>
+        <View style={styles.empresaFaturaRow}>
+          <Pressable
+            disabled={marcandoEmpresaId === item.id || !user?.id}
+            onPress={() => void onMarcarEmpresaFatura(item, null)}
+            style={[styles.empresaChip, !item.emitente_nf_id && styles.empresaChipOn]}
+          >
+            <Text
+              style={[styles.empresaChipTxt, !item.emitente_nf_id && styles.empresaChipTxtOn]}
+            >
+              Nenhuma
+            </Text>
+          </Pressable>
+          {emitentes.map((e) => {
+            const on = item.emitente_nf_id === e.id;
+            return (
+              <Pressable
+                key={e.id}
+                disabled={marcandoEmpresaId === item.id || !user?.id}
+                onPress={() => void onMarcarEmpresaFatura(item, e.id)}
+                style={[styles.empresaChip, on && styles.empresaChipOn]}
+              >
+                <Text style={[styles.empresaChipTxt, on && styles.empresaChipTxtOn]} numberOfLines={1}>
+                  {emitenteNome(e)}
+                </Text>
+              </Pressable>
+            );
+          })}
         </View>
         <Pressable
           style={[styles.nfBtn, !item.pode_emitir_nf && styles.nfBtnDisabled]}
@@ -520,10 +630,18 @@ export default function AzoupDashboardScreen() {
           <ExportReportButtons
             disabled={filteredClientes.length === 0}
             getReport={() =>
-              buildAzoupClientesExport(filteredClientes, {
-                search: debouncedSearch,
-                status: statusFilter,
-              })
+              buildAzoupClientesExport(
+                filteredClientes.map((c) => ({
+                  ...c,
+                  emitente_nome: c.emitente_nf_id
+                    ? emitenteNomePorId.get(c.emitente_nf_id) ?? null
+                    : null,
+                })),
+                {
+                  search: debouncedSearch,
+                  status: statusFilter,
+                },
+              )
             }
           />
           <PrimaryButton
@@ -579,6 +697,26 @@ export default function AzoupDashboardScreen() {
                   key={o.id}
                   onPress={() => setOrigemFilter(o.id)}
                   style={[styles.chip, active && styles.chipOrigemOn]}
+                >
+                  <Text style={[styles.chipTxt, active && styles.chipTxtOn]}>{o.label}</Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          <View style={styles.chipsRow}>
+            {(
+              [
+                { id: 'todos' as const, label: 'Todas empresas' },
+                ...emitentes.map((e) => ({ id: e.id, label: emitenteNome(e) })),
+                { id: 'sem_empresa' as const, label: 'Sem empresa' },
+              ] as { id: EmpresaFaturaFiltro; label: string }[]
+            ).map((o) => {
+              const active = empresaFaturaFilter === o.id;
+              return (
+                <Pressable
+                  key={o.id}
+                  onPress={() => setEmpresaFaturaFilter(o.id)}
+                  style={[styles.chip, active && styles.chipEmpresaOn]}
                 >
                   <Text style={[styles.chipTxt, active && styles.chipTxtOn]}>{o.label}</Text>
                 </Pressable>
@@ -669,7 +807,7 @@ export default function AzoupDashboardScreen() {
         onDepois={() => {
           if (!nfLoading) setNfCliente(null);
         }}
-        emitenteIdInicial={emitenteInicial()}
+        emitenteIdInicial={emitenteInicial(nfCliente?.emitente_nf_id)}
         discriminacaoInicial={
           nfCliente
             ? `Assinatura Azoup — ${nfCliente.plano_id ? `plano ${nfCliente.plano_id}` : nfCliente.nome} — ${new Date().getFullYear()}-${`${new Date().getMonth() + 1}`.padStart(2, '0')}`
@@ -907,6 +1045,10 @@ const styles = StyleSheet.create({
     backgroundColor: colors.orange,
     borderColor: colors.orange,
   },
+  chipEmpresaOn: {
+    backgroundColor: colors.petroleum,
+    borderColor: colors.petroleum,
+  },
   chipTxt: {
     fontFamily: fonts.semibold,
     fontSize: 11,
@@ -973,6 +1115,64 @@ const styles = StyleSheet.create({
     fontFamily: fonts.bold,
     fontSize: 10,
     color: colors.orangeDark,
+  },
+  empresaTag: {
+    alignSelf: 'flex-start',
+    maxWidth: '100%',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: radius.sm,
+    backgroundColor: 'rgba(15, 15, 65, 0.10)',
+  },
+  empresaTagTxt: {
+    fontFamily: fonts.bold,
+    fontSize: 10,
+    color: colors.petroleum,
+  },
+  empresaTagVazia: {
+    alignSelf: 'flex-start',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: radius.sm,
+    backgroundColor: colors.gray100,
+  },
+  empresaTagVaziaTxt: {
+    fontFamily: fonts.bold,
+    fontSize: 10,
+    color: colors.gray600,
+  },
+  empresaFaturaLab: {
+    marginTop: spacing.sm,
+    fontFamily: fonts.semibold,
+    fontSize: 10,
+    color: colors.gray600,
+  },
+  empresaFaturaRow: {
+    marginTop: 4,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 4,
+  },
+  empresaChip: {
+    paddingHorizontal: 6,
+    paddingVertical: 3,
+    borderRadius: radius.sm,
+    borderWidth: 1,
+    borderColor: colors.gray200,
+    backgroundColor: colors.white,
+    maxWidth: '100%',
+  },
+  empresaChipOn: {
+    borderColor: colors.petroleum,
+    backgroundColor: colors.infoSoft,
+  },
+  empresaChipTxt: {
+    fontFamily: fonts.semibold,
+    fontSize: 9,
+    color: colors.gray600,
+  },
+  empresaChipTxtOn: {
+    color: colors.petroleum,
   },
   sistemaAntigoRow: {
     marginTop: spacing.sm,

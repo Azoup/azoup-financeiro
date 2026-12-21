@@ -37,6 +37,9 @@ export type AzoupClienteResumo = {
   pode_emitir_nf: boolean;
   /** Cliente veio do sistema antigo (Asaas/legado) — marcado no painel Azoup. */
   sistema_antigo?: boolean;
+  /** Emitente NFS-e / empresa com a qual este cliente Azoup é faturado. */
+  emitente_nf_id?: string | null;
+  emitente_nome?: string | null;
   endereco?: AzoupEnderecoResumo;
 };
 
