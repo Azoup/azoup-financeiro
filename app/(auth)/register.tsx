@@ -2,6 +2,7 @@ import { PrimaryButton } from '@/components/PrimaryButton';
 import { useAuth } from '@/context/AuthContext';
 import { colors, radius, shadows, spacing } from '@/theme/colors';
 import { fonts } from '@/theme/typography';
+import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { useState } from 'react';
 import {
@@ -21,6 +22,7 @@ export default function RegisterScreen() {
   const router = useRouter();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [senhaVisivel, setSenhaVisivel] = useState(false);
   const [loading, setLoading] = useState(false);
 
   const onSubmit = async () => {
@@ -67,14 +69,31 @@ export default function RegisterScreen() {
             onChangeText={setEmail}
           />
           <Text style={styles.label}>Senha</Text>
-          <TextInput
-            style={styles.input}
-            secureTextEntry
-            placeholder="Mínimo 6 caracteres"
-            placeholderTextColor={colors.gray400}
-            value={password}
-            onChangeText={setPassword}
-          />
+          <View style={styles.senhaWrap}>
+            <TextInput
+              nativeID="cadastro-senha"
+              style={[styles.input, styles.senhaInput]}
+              secureTextEntry={!senhaVisivel}
+              placeholder="Mínimo 6 caracteres"
+              placeholderTextColor={colors.gray400}
+              value={password}
+              onChangeText={setPassword}
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+            <Pressable
+              onPress={() => setSenhaVisivel((atual) => !atual)}
+              style={styles.olho}
+              accessibilityRole="button"
+              accessibilityLabel={senhaVisivel ? 'Ocultar senha' : 'Mostrar senha'}
+            >
+              <Ionicons
+                name={senhaVisivel ? 'eye-off-outline' : 'eye-outline'}
+                size={22}
+                color={colors.gray600}
+              />
+            </Pressable>
+          </View>
           <PrimaryButton title="Cadastrar" variant="brand" onPress={onSubmit} loading={loading} />
           <Pressable onPress={() => router.push('/(auth)/login')}>
             <Text style={styles.link}>Já tenho conta</Text>
@@ -118,6 +137,25 @@ const styles = StyleSheet.create({
     fontFamily: fonts.regular,
     marginBottom: spacing.md,
     color: colors.gray800,
+  },
+  senhaWrap: {
+    position: 'relative',
+    justifyContent: 'center',
+    marginBottom: spacing.md,
+  },
+  senhaInput: {
+    marginBottom: 0,
+    paddingRight: 44,
+  },
+  olho: {
+    position: 'absolute',
+    right: 4,
+    top: 0,
+    bottom: 0,
+    justifyContent: 'center',
+    paddingHorizontal: spacing.sm,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
   },
   link: {
     marginTop: spacing.lg,

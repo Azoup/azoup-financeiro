@@ -249,6 +249,10 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
         border-color: ${primary} !important;
         box-shadow: ${focusRing} !important;
       }
+      #login-senha,
+      #cadastro-senha {
+        padding-right: 44px !important;
+      }
     `;
   }, [isDark]);
 

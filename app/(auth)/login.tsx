@@ -2,6 +2,7 @@ import { PrimaryButton } from '@/components/PrimaryButton';
 import { useAuth } from '@/context/AuthContext';
 import { colors, radius, shadows, spacing } from '@/theme/colors';
 import { fonts } from '@/theme/typography';
+import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { useState } from 'react';
 import {
@@ -21,6 +22,7 @@ export default function LoginScreen() {
   const router = useRouter();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [senhaVisivel, setSenhaVisivel] = useState(false);
   const [loading, setLoading] = useState(false);
   const [focusField, setFocusField] = useState<'email' | 'pass' | null>(null);
 
@@ -78,16 +80,33 @@ export default function LoginScreen() {
             onBlur={() => setFocusField(null)}
           />
           <Text style={styles.label}>Senha</Text>
-          <TextInput
-            style={[styles.input, focusField === 'pass' && styles.inputFocused]}
-            secureTextEntry
-            placeholder="••••••••"
-            placeholderTextColor={colors.gray400}
-            value={password}
-            onChangeText={setPassword}
-            onFocus={() => setFocusField('pass')}
-            onBlur={() => setFocusField(null)}
-          />
+          <View style={styles.senhaWrap}>
+            <TextInput
+              nativeID="login-senha"
+              style={[styles.input, styles.senhaInput, focusField === 'pass' && styles.inputFocused]}
+              secureTextEntry={!senhaVisivel}
+              placeholder="••••••••"
+              placeholderTextColor={colors.gray400}
+              value={password}
+              onChangeText={setPassword}
+              onFocus={() => setFocusField('pass')}
+              onBlur={() => setFocusField(null)}
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+            <Pressable
+              onPress={() => setSenhaVisivel((atual) => !atual)}
+              style={styles.olho}
+              accessibilityRole="button"
+              accessibilityLabel={senhaVisivel ? 'Ocultar senha' : 'Mostrar senha'}
+            >
+              <Ionicons
+                name={senhaVisivel ? 'eye-off-outline' : 'eye-outline'}
+                size={22}
+                color={colors.gray600}
+              />
+            </Pressable>
+          </View>
           <PrimaryButton title="Entrar" variant="brand" onPress={onSubmit} loading={loading} style={styles.btn} />
           <Pressable onPress={() => router.push('/(auth)/register')}>
             <Text style={styles.link}>Não tem conta? Cadastre-se</Text>
@@ -186,6 +205,25 @@ const styles = StyleSheet.create({
   },
   inputFocused: {
     borderColor: colors.orange,
+  },
+  senhaWrap: {
+    position: 'relative',
+    justifyContent: 'center',
+    marginBottom: spacing.md,
+  },
+  senhaInput: {
+    marginBottom: 0,
+    paddingRight: 44,
+  },
+  olho: {
+    position: 'absolute',
+    right: 4,
+    top: 0,
+    bottom: 0,
+    justifyContent: 'center',
+    paddingHorizontal: spacing.sm,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
   },
   btn: {
     marginTop: spacing.sm,
